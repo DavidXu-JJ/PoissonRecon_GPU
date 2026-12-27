@@ -10,6 +10,10 @@ Testing environment: Ubuntu 22.04 1 LTS, CUDA 11.7, gcc-9
 
 ## Example
 
+### Bunny
+
+<img src="./images/bunny.png" style="zoom:33%;" />
+
 ### Eagle
 
 <img src="./images/eagle.png" style="zoom:33%;" />
