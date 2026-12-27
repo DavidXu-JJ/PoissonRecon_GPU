@@ -26,7 +26,3 @@ Both meshes are closed and have no duplicate vertices.
 ### Eagle
 
 <img src="./images/eagle.png" style="zoom:33%;" />
-
-### Torso
-
-<img src="./images/torso.png" style="zoom:33%;" />
