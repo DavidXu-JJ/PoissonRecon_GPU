@@ -4,9 +4,18 @@ Reference: [Poisson Surface Reconstruction](https://hhoppe.com/poissonrecon.pdf)
 
 This algorithm reconstruct the surface by inputing the cloud point of the object.
 
-Compared with V1 version of CPU implementation taking about 100s to process Bunny, this version takes 2.4s to process Bunny on RTX 2050 with maxDepth = 8 (depth number start from 0).
+Compared with V1 version of CPU implementation taking about 100s to process Bunny, this version takes 12.2s (including I/O) to process Bunny on RTX A5000 with maxDepth = 8 (depth number start from 0).
 
-Testing environment: Ubuntu 22.04 1 LTS, CUDA 11.7, gcc-9
+Testing environment: Ubuntu 22.04.5 LTS (WSL2), CUDA 12.8, gcc-11
+
+Results with maxDepth = 8:
+
+| Model | Points | Triangles | Time (including I/O) | Mean distance from points to surface |
+| ----- | ------ | --------- | -------------------- | ------------------------------------ |
+| Bunny | 362,271 | 288,780 | 12.2s | 0.19 voxel |
+| Eagle | 796,825 | 226,252 | 10.4s | 0.51 voxel |
+
+Both meshes are closed and have no duplicate vertices.
 
 ## Example
 
