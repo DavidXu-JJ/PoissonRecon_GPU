@@ -705,21 +705,22 @@ __constant__ int edgeVertex[12][2]={
         {2,6}
 };
 
+// [children Key = x<<2|y<<1|z][face] -> the parent's face that contains it, or -1
 __constant__ int parentFaceKind[8][6]={
         {0,-1,2,-1,4,-1},
-        {-1,1,2,-1,4,-1},
-        {0,-1,-1,3,4,-1},
-        {-1,1,-1,3,4,-1},
         {0,-1,2,-1,-1,5},
-        {-1,1,2,-1,-1,5},
+        {0,-1,-1,3,4,-1},
         {0,-1,-1,3,-1,5},
-        {0,1,-1,3,-1,5}
+        {-1,1,2,-1,4,-1},
+        {-1,1,2,-1,-1,5},
+        {-1,1,-1,3,4,-1},
+        {-1,1,-1,3,-1,5}
 };
 
 
 // [vertexId] -> next children Key
 __constant__ int childrenVertexKind[8]={
-        0,1,3,2,4,5,7,6
+        0,4,2,6,1,5,3,7
 };
 
 __constant__ int faceVertexs[6][4]={
@@ -729,6 +730,11 @@ __constant__ int faceVertexs[6][4]={
         {2,3,6,7},
         {0,1,2,3},
         {4,5,6,7}
+};
+
+// [face] -> index in neighs of the node on the other side
+__constant__ int faceNeighbor[6]={
+        4,22,10,16,12,14
 };
 
 __constant__ int faceEdges[6][4]={

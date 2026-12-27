@@ -67,6 +67,7 @@ public:
         for(int i=0;i<12;++i){
             edges[i] = n.edges[i];
         }
+        return *this;
     }
 };
 

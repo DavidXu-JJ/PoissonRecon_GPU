@@ -77,6 +77,8 @@ public:
 
 template<int Degree,int PolyCount>
 __device__ float value(const ConfirmedPPolynomial<Degree,PolyCount> &cp,const float &val){
+    // the last start is the end of the support, the sum there is only 0 up to rounding
+    if(val >= cp.polys[PolyCount-1].start) return 0;
     float res=0;
     for(int i=0;i<PolyCount && val > cp.polys[i].start;++i){
         float temp=1;

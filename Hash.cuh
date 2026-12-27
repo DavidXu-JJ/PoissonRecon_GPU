@@ -36,34 +36,15 @@ KeyValue* create_hashtable(){
     return hashtable;
 }
 
-__device__ void insert(KeyValue *hashtable,const int& key,const int& value){
-    int slot = hash(key);
-    while(true)
-    {
-        int prev = atomicCAS(&hashtable[slot].key, kEmpty, key);
-        if (prev == kEmpty || prev == key)
-        {
-            hashtable[slot].value = value;
-            return;
-        }
-        slot = (slot + 1) & (kHashTableCapacity-1);
-    }
-}
-
 __device__ void insertMin(KeyValue *hashtable,const int& key,const int& value){
     int slot = hash(key);
     while(true)
     {
         int prev = atomicCAS(&hashtable[slot].key, kEmpty, key);
-        if(prev == kEmpty)
+        if(prev == kEmpty || prev == key)
         {
-            atomicExch(&hashtable[slot].value,0x7fffffff);
-            atomicMin(&hashtable[slot].value,value);
-            return;
-        }
-        if(prev == key)
-        {
-            atomicMin(&hashtable[slot].value,value);
+            // an empty value is 0xffffffff, already the largest unsigned int
+            atomicMin((unsigned int *)&hashtable[slot].value,(unsigned int)value);
             return;
         }
         slot = (slot + 1) & (kHashTableCapacity-1);

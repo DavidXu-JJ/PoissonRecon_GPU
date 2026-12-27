@@ -16,6 +16,9 @@
 #include "thrust/scan.h"
 #include "thrust/sort.h"
 #include "thrust/copy.h"
+#include "thrust/count.h"
+#include "thrust/unique.h"
+#include "thrust/set_operations.h"
 #include "Hash.cuh"
 #include "PPolynomial.cuh"
 #include "FunctionData.cuh"
@@ -328,7 +331,8 @@ __global__ void generateUniqueNodeArrayD_1(OctNode *NodeArray_D,int DSize,KeyVal
         atomicMin(&uniqueNodeArrayD_1[idx].pidx,NodeArray_D[i].pidx);
         atomicAdd(&uniqueNodeArrayD_1[idx].dnum,NodeArray_D[i].dnum);
         atomicMin(&uniqueNodeArrayD_1[idx].didx,NodeArray_D[i].didx);
-        insert(uniqueNode_D_1_Idx_To_NodeArray_D_Idx,idx,i);
+        // updateEmptyNodeInfo reads the parent of the first valid sibling, so the lowest sibling has to win
+        insertMin(uniqueNode_D_1_Idx_To_NodeArray_D_Idx,idx,i);
         uniqueNodeArrayD_1[idx].children[sonKey]=i;
     }
 }
@@ -417,7 +421,7 @@ __global__ void updateParentChildren(int *BaseAddressArray_d,OctNode *NodeArray,
             NodeArray[i].parent=-1;
 #pragma unroll
             for(int child=0;child<8;++child){
-                NodeArray[i].children[child] += BaseAddressArray_d[depth+1];
+                NodeArray[i].children[child] = BaseAddressArray_d[depth+1] + child;
             }
         }else {
             NodeArray[i].parent += BaseAddressArray_d[depth - 1];
@@ -457,12 +461,13 @@ __global__ void updateEmptyNodeInfo(int *BaseAddressArray_d,OctNode *NodeArray,i
 
         for(int j=0;j<8;++j){
             int idx=i+j;
-            if(NodeArray[idx].pnum==0){
+            if(NodeArray[idx].pnum==0 || depth==maxDepth){
                 for(int k=0;k<8;++k){
                     NodeArray[idx].children[k]=-1;
                 }
             }else{
-                int basePos;
+                // children[0] of the first node is stored as 0, so it may be the only child and not be found below
+                int basePos=BaseAddressArray_d[depth+1];
                 for(int k=0;k<8;++k){
                     if(NodeArray[idx].children[k]>0){
                         basePos=NodeArray[idx].children[k]-k;
@@ -506,6 +511,100 @@ __global__ void computeNeighbor(OctNode *NodeArray,int left,int right,int depthD
             }
         }
     }
+}
+
+__host__ __device__ void getNodeCenterAllDepth(const int &key,Point3D<float> &myCenter,int nowDepth);
+
+// key of the maxDepth cell that holds the point
+__global__ void generateCellKey(Point3D<float> *points,int *cellKey,int size){
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    for(int i=offset;i<size;i+=stride){
+        cellKey[i]=int(encodePoint(points[i],0)>>32);
+    }
+}
+
+// keys of the 27 cells around each cell, a neighbor outside the unit cube is replaced by the cell itself
+__global__ void generateNeighborCellKey(int *cellKey,int size,int *neighborKey){
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    float width=1.0f/(1<<maxDepth);
+    for(int i=offset;i<size;i+=stride){
+        Point3D<float> center;
+        getNodeCenterAllDepth(cellKey[i],center,maxDepth);
+        for(int j=0;j<27;++j){
+            Point3D<float> pos;
+            pos.coords[0]=center.coords[0]+(j/9-1)*width;
+            pos.coords[1]=center.coords[1]+((j/3)%3-1)*width;
+            pos.coords[2]=center.coords[2]+(j%3-1)*width;
+            bool inside=true;
+            for(int k=0;k<3;++k){
+                if(pos.coords[k]<0 || pos.coords[k]>1) inside=false;
+            }
+            neighborKey[27*i+j] = inside ? int(encodePoint(pos,0)>>32) : cellKey[i];
+        }
+    }
+}
+
+__global__ void generateCellCenter(int *cellKey,int size,Point3D<float> *center){
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    for(int i=offset;i<size;i+=stride){
+        getNodeCenterAllDepth(cellKey[i],center[i],maxDepth);
+    }
+}
+
+// Every maxDepth cell that holds a sample needs its 27 neighbors, or the basis functions there are missing
+// and the surface bulges where samples lie next to a coarse cell.
+// So put a sample with zero normal at the center of each missing neighbor.
+__host__ void padNeighborCells(Point3D<float> *&samplePoints_d,Point3D<float> *&sampleNormals_d,int &count)
+{
+    dim3 grid(32,32);
+    dim3 block(32,32);
+    int *cellKey=NULL;
+    CHECK(cudaMalloc((int **)&cellKey,1ll * sizeof(int) * count));
+    generateCellKey<<<grid,block>>>(samplePoints_d,cellKey,count);
+    cudaDeviceSynchronize();
+    thrust::device_ptr<int> cellKey_ptr=thrust::device_pointer_cast<int>(cellKey);
+    thrust::sort(cellKey_ptr,cellKey_ptr+count);
+    int cellNum=thrust::unique(cellKey_ptr,cellKey_ptr+count)-cellKey_ptr;
+
+    int *neighborKey=NULL;
+    CHECK(cudaMalloc((int **)&neighborKey,1ll * sizeof(int) * 27 * cellNum));
+    generateNeighborCellKey<<<grid,block>>>(cellKey,cellNum,neighborKey);
+    cudaDeviceSynchronize();
+    thrust::device_ptr<int> neighborKey_ptr=thrust::device_pointer_cast<int>(neighborKey);
+    thrust::sort(neighborKey_ptr,neighborKey_ptr+27*cellNum);
+    int neighborNum=thrust::unique(neighborKey_ptr,neighborKey_ptr+27*cellNum)-neighborKey_ptr;
+
+    int *emptyKey=NULL;
+    CHECK(cudaMalloc((int **)&emptyKey,1ll * sizeof(int) * neighborNum));
+    thrust::device_ptr<int> emptyKey_ptr=thrust::device_pointer_cast<int>(emptyKey);
+    int emptyNum=thrust::set_difference(neighborKey_ptr,neighborKey_ptr+neighborNum,
+                                        cellKey_ptr,cellKey_ptr+cellNum,emptyKey_ptr)-emptyKey_ptr;
+    cudaFree(cellKey);
+    cudaFree(neighborKey);
+
+    long long oldByte = 1ll * sizeof(Point3D<float>) * count;
+    long long addByte = 1ll * sizeof(Point3D<float>) * emptyNum;
+    Point3D<float> *points=NULL,*normals=NULL;
+    CHECK(cudaMalloc((Point3D<float> **)&points,oldByte+addByte));
+    CHECK(cudaMalloc((Point3D<float> **)&normals,oldByte+addByte));
+    CHECK(cudaMemcpy(points,samplePoints_d,oldByte,cudaMemcpyDeviceToDevice));
+    CHECK(cudaMemcpy(normals,sampleNormals_d,oldByte,cudaMemcpyDeviceToDevice));
+    generateCellCenter<<<grid,block>>>(emptyKey,emptyNum,points+count);
+    CHECK(cudaMemset(normals+count,0,addByte));
+    cudaDeviceSynchronize();
+
+    cudaFree(emptyKey);
+    cudaFree(samplePoints_d);
+    cudaFree(sampleNormals_d);
+    samplePoints_d=points;
+    sampleNormals_d=normals;
+    count+=emptyNum;
 }
 
 __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float &scale,int &count,int &NodeArray_sz,
@@ -579,6 +678,8 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
 
     CHECK(cudaMalloc((Point3D<float> **)&sampleNormals_d,sizeof(Point3D<float>) * count));
     CHECK(cudaMemcpy(sampleNormals_d,n_h,sizeof(Point3D<float>) * count, cudaMemcpyHostToDevice));
+
+    padNeighborCells(samplePoints_d,sampleNormals_d,count);
 
     /**     Step 2: compute shuffled xyz key and sorting code   */
     long long *key=NULL;
@@ -749,6 +850,7 @@ __host__ void pipelineBuildNodeArray(char *fileName,Point3D<float> &center,float
             allNodeNums_D_1 = 1;
             NodeArray_D_1=uniqueNode_D_1;
         }
+        destroy_hashtable(uniqueNode_D_1_Idx_To_NodeArray_D_Idx);
 
         NodeArrays[depthD-1]=NodeArray_D_1;
         NodeArray_D=NodeArray_D_1;
@@ -929,7 +1031,8 @@ __device__ float F_center_width_Point(const ConfirmedPPolynomial<convTimes,convT
     return ret;
 }
 
-__global__ void computeVectorField(ConfirmedPPolynomial<convTimes,convTimes+2> *BaseFunctionMaxDepth_d,Point3D<float> *samplePoints_d,Point3D<float> *sampleNormals_d,OctNode *NodeArray,int left,int right,Point3D<float> *VectorField){
+// launched with 1024 threads per block, more than 64 registers would make the launch fail
+__global__ __launch_bounds__(1024) void computeVectorField(ConfirmedPPolynomial<convTimes,convTimes+2> *BaseFunctionMaxDepth_d,Point3D<float> *samplePoints_d,Point3D<float> *sampleNormals_d,OctNode *NodeArray,int left,int right,Point3D<float> *VectorField){
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
     int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
@@ -1006,7 +1109,7 @@ __global__ void precomputeEncodedFunctionIdxOfNode(OctNode *NodeArray,int NodeAr
 
 __global__ void computeEncodedFinerNodesDivergence(int *BaseAddressArray_d, int *EncodedNodeIdxInFunction,
                                                    OctNode *NodeArray, int left, int right,
-                                                   Point3D<float> *VectorField,const double *dot_F_DF,
+                                                   Point3D<float> *VectorField,const double *dot_F_DF,const double *dot_F_F,
                                                    float *Divergence) {
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -1048,9 +1151,9 @@ __global__ void computeEncodedFinerNodesDivergence(int *BaseAddressArray_d, int 
                 scratch[2] = idxO_1[2] + idxO_2[2] * res;
 
                 Point3D<float> uo;
-                uo.coords[0]=dot_F_DF[scratch[0]];
-                uo.coords[1]=dot_F_DF[scratch[1]];
-                uo.coords[2]=dot_F_DF[scratch[2]];
+                uo.coords[0]=dot_F_DF[scratch[0]]*dot_F_F[scratch[1]]*dot_F_F[scratch[2]];
+                uo.coords[1]=dot_F_DF[scratch[1]]*dot_F_F[scratch[0]]*dot_F_F[scratch[2]];
+                uo.coords[2]=dot_F_DF[scratch[2]]*dot_F_F[scratch[0]]*dot_F_F[scratch[1]];
                 val += DotProduct(vo,uo);
             }
         }
@@ -1096,7 +1199,7 @@ __global__ void generateDIdxArray(OctNode *NodeArray,int idx,int *coverNums,int 
 
 __global__ void computeEncodedCoarserNodesDivergence(int *DIdxArray,int coverNums,int *BaseAddressArray_d,
                                                      int *NodeIdxInFunction,
-                                                     Point3D<float> *VectorField,const double *dot_F_DF,
+                                                     Point3D<float> *VectorField,const double *dot_F_DF,const double *dot_F_F,
                                                      int idx,float *divg){
     int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
     int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
@@ -1132,9 +1235,9 @@ __global__ void computeEncodedCoarserNodesDivergence(int *DIdxArray,int coverNum
         scratch[2] = idxO_1[2] + idxO_2[2] * res;
 
         Point3D<float> uo;
-        uo.coords[0]=dot_F_DF[scratch[0]];
-        uo.coords[1]=dot_F_DF[scratch[1]];
-        uo.coords[2]=dot_F_DF[scratch[2]];
+        uo.coords[0]=dot_F_DF[scratch[0]]*dot_F_F[scratch[1]]*dot_F_F[scratch[2]];
+        uo.coords[1]=dot_F_DF[scratch[1]]*dot_F_F[scratch[0]]*dot_F_F[scratch[2]];
+        uo.coords[2]=dot_F_DF[scratch[2]]*dot_F_F[scratch[0]]*dot_F_F[scratch[1]];
 
         divg[i] = DotProduct(vo,uo);
     }
@@ -1212,6 +1315,50 @@ __global__ void GenerateSingleNodeLaplacian(double *dot_F_F,double *dot_F_D2F,
     }
 }
 
+// Eq.(8) of the paper: a depth only solves for what the solutions of the coarser depths leave over
+__global__ void subtractCoarserSolution(double *dot_F_F,double *dot_F_D2F,
+                                        int *EncodedNodeIdxInFunction,OctNode *NodeArray,
+                                        int left,int right,
+                                        float *d_x,float *Divergence)
+{
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    offset+=left;
+    int res=resolution;
+    int decode_offset1=(1<<(maxDepth+1));
+    int decode_offset2=(1<<(2*(maxDepth+1)));
+    for(int i=offset;i<right;i+=stride){
+        int idxO_1[3];
+        int encode_idx=EncodedNodeIdxInFunction[i];
+        idxO_1[0]=encode_idx%decode_offset1;
+        idxO_1[1]=(encode_idx/decode_offset1)%decode_offset1;
+        idxO_1[2]=encode_idx/decode_offset2;
+
+        double sum=0;
+        for(int ancestor=NodeArray[i].parent;ancestor!=-1;ancestor=NodeArray[ancestor].parent){
+            for(int j=0;j<27;++j){
+                int neigh=NodeArray[ancestor].neighs[j];
+                if(neigh == -1) continue;
+
+                int idxO_2[3];
+                encode_idx=EncodedNodeIdxInFunction[neigh];
+                idxO_2[0]=encode_idx%decode_offset1;
+                idxO_2[1]=(encode_idx/decode_offset1)%decode_offset1;
+                idxO_2[2]=encode_idx/decode_offset2;
+
+                int scratch[3];
+                scratch[0] = idxO_1[0] * res + idxO_2[0];
+                scratch[1] = idxO_1[1] * res + idxO_2[1];
+                scratch[2] = idxO_1[2] * res + idxO_2[2];
+
+                sum += GetLaplacianEntry(dot_F_F,dot_F_D2F,scratch) * d_x[neigh];
+            }
+        }
+        Divergence[i] -= sum;
+    }
+}
+
 struct validEntry{
     __device__ bool operator()(const int &x){
         return x >= 0;
@@ -1257,6 +1404,10 @@ __host__ void LaplacianIteration(int *BaseAddressArray_h, int *NodeArrayCount_h,
                                                     EncodedNodeIdxInFunction,NodeArray,
                                                     BaseAddressArray_h[i],BaseAddressArray_h[i]+nowDepthNodesNum,
                                                     rowCount + 1,colIdx,val);
+        subtractCoarserSolution<<<grid,block>>>(dot_F_F,dot_F_D2F,
+                                                EncodedNodeIdxInFunction,NodeArray,
+                                                BaseAddressArray_h[i],BaseAddressArray_h[i]+nowDepthNodesNum,
+                                                d_x,Divergence);
         cudaDeviceSynchronize();
 
 
@@ -1331,7 +1482,14 @@ __host__ void LaplacianIteration(int *BaseAddressArray_h, int *NodeArrayCount_h,
     printf("Pure CG solving process takes:%fms\n",total_time);
 }
 
-__global__ void calculatePointsImplicitFunctionValue(Point3D<float> *samplePoints_d,int *PointToNodeArrayD,int count,int start_D,
+// padNeighborCells adds samples with zero normal, they only shape the octree
+struct validSample{
+    __device__ bool operator()(const Point3D<float> &normal){
+        return normal.coords[0]!=0 || normal.coords[1]!=0 || normal.coords[2]!=0;
+    }
+};
+
+__global__ void calculatePointsImplicitFunctionValue(Point3D<float> *samplePoints_d,Point3D<float> *sampleNormals_d,int *PointToNodeArrayD,int count,int start_D,
                                                      OctNode *NodeArray,float *d_x,
                                                      int *EncodedNodeIdxInFunction, ConfirmedPPolynomial<convTimes+1,convTimes+2> *baseFunctions_d,
                                                      float *pointValue)
@@ -1344,6 +1502,7 @@ __global__ void calculatePointsImplicitFunctionValue(Point3D<float> *samplePoint
     int decode_offset1=(1<<(maxD+1));
     int decode_offset2=(1<<(2*(maxD+1)));
     for(int i=offset;i<count;i+=stride){
+        if(!validSample()(sampleNormals_d[i])) continue;
         int leaveNodeIdx = start_D + PointToNodeArrayD[i];
         int nowNode = leaveNodeIdx;
         float val=0.0f;
@@ -2270,7 +2429,7 @@ __global__ void computeVertexImplicitFunctionValue(VertexNode *VertexArray,int V
     for(int i=offset;i<VertexArray_sz;i+=stride){
         VertexNode nowVertex = VertexArray[i];
         int depth = nowVertex.depth;
-        float val=0.0f;
+        double val=0;  // the sign must not depend on the order of the sum, or shared vertices tear the mesh
         int exceedChildrenId = childrenVertexKind[nowVertex.vertexKind];
         int nowNode = nowVertex.ownerNodeIdx;
         if(nowNode>0){
@@ -2341,7 +2500,7 @@ __global__ void computeSubdivideVertexImplicitFunctionValue(VertexNode *Subdivid
     for(int i=offset;i<SubdivideVertexArray_sz;i+=stride){
         VertexNode nowVertex = SubdivideVertexArray[i];
         int depth = maxDepth;
-        float val=0.0f;
+        double val=0;
         int nowNode = nowVertex.ownerNodeIdx;
         if(nowNode>0){
             while(nowNode != -1){
@@ -2399,7 +2558,7 @@ __global__ void computeSubdivideVertexImplicitFunctionValue(VertexNode *Subdivid
     for(int i=offset;i<SubdivideVertexArray_sz;i+=stride){
         VertexNode nowVertex = SubdivideVertexArray[i];
         int depth = maxDepth;
-        float val=0.0f;
+        double val=0;
         int nowNode = nowVertex.ownerNodeIdx;
         if(nowNode>0){
             while(nowNode != -1){
@@ -2591,6 +2750,9 @@ __device__ void interpolatePoint(const Point3D<float> &p1,const Point3D<float> &
         }
     }
     float pivot = v1/(v1-v2);
+    // stay strictly inside the edge (also when v1 and v2 are 0), getVertexKey tells the edge from the position
+    if(!(pivot > 0.001f)) pivot = 0.001f;
+    if(pivot > 0.999f) pivot = 0.999f;
     float another_pivot=1-pivot;
     out.coords[dim]= p2.coords[dim] * pivot + p1.coords[dim] * another_pivot;
 //    out.coords[dim]=p1.coords[dim]+(p2.coords[dim]-p1.coords[dim])*pivot;
@@ -2985,11 +3147,67 @@ __global__ void ProcessLeafNodesAtOtherDepth(OctNode *NodeArray,int left,int rig
     }
 }
 
+// hasTriangle is -1 once a leaf has been subdivided
 struct ifSubdivide{
     __device__ bool operator()(const OctNode &x){
-        return (x.children[0] == -1) && (x.hasTriangle || x.hasIntersection);
+        return (x.children[0] == -1) && x.hasTriangle != -1 && (x.hasTriangle || x.hasIntersection);
     }
 };
+
+// The new surface may leave a subdivided node through a face shared with a coarser leaf.
+// That leaf has to be subdivided in the next round, or the mesh stays open there.
+__global__ void markCrossedCoarseLeaf(EasyOctNode *SubdivideArray,int left,int right,
+                                      int *SubdivideCubeCatagory,
+                                      OctNode *NodeArray,int NodeArray_sz)
+{
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    offset+=left;
+    for(int i=offset;i<right;i+=stride){
+        int nowCubeCatagory = SubdivideCubeCatagory[i-left];
+        for(int j=0;j<6;++j){
+            if(SubdivideArray[i].neighs[faceNeighbor[j]] != -1) continue;
+            int negative=0;
+            for(int k=0;k<4;++k){
+                negative += (nowCubeCatagory >> faceVertexs[j][k]) & 1;
+            }
+            if(negative == 0 || negative == 4) continue;
+
+            int neigh = -1;
+            int ancestor = SubdivideArray[i].parent;
+            while(neigh == -1 && ancestor != -1){
+                if(ancestor < NodeArray_sz){
+                    neigh = NodeArray[ancestor].neighs[faceNeighbor[j]];
+                    ancestor = NodeArray[ancestor].parent;
+                }else{
+                    neigh = SubdivideArray[ancestor - NodeArray_sz].neighs[faceNeighbor[j]];
+                    ancestor = SubdivideArray[ancestor - NodeArray_sz].parent;
+                }
+            }
+            if(neigh != -1 && neigh < NodeArray_sz){
+                NodeArray[neigh].hasIntersection = 1;
+            }
+        }
+    }
+}
+
+// link the original leaves into NodeArray again and mark them as subdivided
+__global__ void restoreSubdivideNode(OctNode *SubdivideNode,int left,int right,
+                                     int *SubdivideDepthBuffer,
+                                     OctNode *NodeArray)
+{
+    int stride=gridDim.x * gridDim.y * gridDim.z * blockDim.x * blockDim.y * blockDim.z;
+    int blockId = (gridDim.x * blockIdx.y) + blockIdx.x;
+    int offset= (blockId * (blockDim.x * blockDim.y)) + (threadIdx.y * blockDim.x) + threadIdx.x;
+    offset+=left;
+    for(int i=offset;i<right;i+=stride){
+        int nodeIdx = SubdivideNode[i].neighs[13];
+        int sonKey = ( SubdivideNode[i].key >> (3 * (maxDepth-SubdivideDepthBuffer[i])) ) & 7;
+        NodeArray[SubdivideNode[i].parent].children[sonKey] = nodeIdx;
+        NodeArray[nodeIdx].hasTriangle = -1;
+    }
+}
 
 __global__ void precomputeSubdivideDepth(OctNode *SubdivideNode,int SubdivideNum,
                                          int *DepthBuffer,
@@ -3217,30 +3435,44 @@ __global__ void computeRebuildNeighbor(EasyOctNode *SubdivideArray,int left,int 
 }
 
 
+// key of the maxDepth grid edge the vertex lies on
+__host__ long long getVertexKey(const Point3D<float> &p){
+    long long key=0;
+    for(int i=0;i<DIMENSION;++i){
+        float pos=p.coords[i]*(1<<maxDepth_h);
+        long long cell=(long long)floor(pos);
+        key = (key<<20) | (2*cell + (pos!=cell));
+    }
+    return key;
+}
+
+// vertexIdx merges the vertices that the separately processed parts have in common
 __host__ void insertTriangle(Point3D<float> *VertexBuffer,const int &allVexNums,
                              int *TriangleBuffer,const int &allTriNums,
-                             CoredVectorMeshData &mesh)
+                             CoredVectorMeshData &mesh,std::unordered_map<long long,int> &vertexIdx)
 {
-    int previousVertex = mesh.inCorePoints.size();
-    for(int i=0;i<allVexNums;++i){
-        if(abs(VertexBuffer[i].coords[0])<EPSILON)
-            printf("error\n");
-        mesh.inCorePoints.push_back(VertexBuffer[i]);
-    }
     int inCoreFlag=0;
     for(int i=0;i<3;++i){
         inCoreFlag|=CoredMeshData::IN_CORE_FLAG[i];
     }
     for(int i=0;i<allTriNums;++i){
         TriangleIndex tri;
+        bool valid=true;
         for(int j=0;j<3;++j) {
-            tri.idx[j] = TriangleBuffer[3*i+j] + previousVertex;
-            if(tri.idx[j]<0 || tri.idx[j]>=allVexNums + previousVertex){
-                printf("%d %d\n",tri.idx[j]-previousVertex,allVexNums);
+            int idx = TriangleBuffer[3*i+j];
+            if(idx<0 || idx>=allVexNums){
+                printf("%d %d\n",idx,allVexNums);
                 printf("tri error\n");
+                valid=false;
+                break;
             }
+            auto vertex = vertexIdx.insert(std::make_pair(getVertexKey(VertexBuffer[idx]),int(mesh.inCorePoints.size())));
+            if(vertex.second){
+                mesh.inCorePoints.push_back(VertexBuffer[idx]);
+            }
+            tri.idx[j] = vertex.first->second;
         }
-        mesh.addTriangle(tri,inCoreFlag);
+        if(valid) mesh.addTriangle(tri,inCoreFlag);
     }
 }
 
@@ -3399,7 +3631,7 @@ int main() {
     printf("left:%d,right:%d\n",BaseAddressArray[5],NodeArray_sz);
     computeEncodedFinerNodesDivergence<<<grid,block>>>(BaseAddressArray_d, EncodedNodeIdxInFunction,
                                                        NodeArray, BaseAddressArray[5],BaseAddressArray[maxDepth_h]+NodeArrayCount_h[maxDepth_h],
-                                                       VectorField, dot_F_DF,
+                                                       VectorField, dot_F_DF, dot_F_F,
                                                        Divergence);
     cudaDeviceSynchronize();
 
@@ -3442,7 +3674,7 @@ int main() {
 
             computeEncodedCoarserNodesDivergence<<<grid,block>>>(DIdxArray, coverNums_h[27], BaseAddressArray_d,
                                                                  EncodedNodeIdxInFunction,
-                                                                 VectorField, dot_F_DF,
+                                                                 VectorField, dot_F_DF, dot_F_F,
                                                                  j, divg);
             cudaDeviceSynchronize();
             thrust::device_ptr<float> divg_ptr=thrust::device_pointer_cast<float>(divg);
@@ -3484,7 +3716,7 @@ int main() {
 
     grid=(32,32);
     block=(32,32);
-    calculatePointsImplicitFunctionValue<<<grid,grid>>>(samplePoints_d,PointToNodeArrayD,count,BaseAddressArray[maxDepth_h],
+    calculatePointsImplicitFunctionValue<<<grid,block>>>(samplePoints_d,sampleNormals_d,PointToNodeArrayD,count,BaseAddressArray[maxDepth_h],
                                                          NodeArray,d_x,
                                                          EncodedNodeIdxInFunction,baseFunctions_d,
                                                          pointValue);
@@ -3493,7 +3725,8 @@ int main() {
     thrust::device_ptr<float> pointValue_ptr=thrust::device_pointer_cast<float>(pointValue);
     float isoValue=thrust::reduce(pointValue_ptr,pointValue_ptr+count);
     cudaDeviceSynchronize();
-    isoValue/=count;
+    thrust::device_ptr<Point3D<float> > sampleNormals_ptr=thrust::device_pointer_cast<Point3D<float> >(sampleNormals_d);
+    isoValue/=thrust::count_if(sampleNormals_ptr,sampleNormals_ptr+count,validSample());
 
     double mid6 = cpuSecond();
     printf("isoValue:%f\nGPU calculate isoValue takes:%lfs\n",isoValue,mid6-mid5);
@@ -3753,14 +3986,11 @@ int main() {
     int validVexAddress_sz = validVexAddress_end - validVexAddress_ptr;
     assert(allVexNums == validVexAddress_sz);
 
-    grid = (std::min(allVexNums / 1024 , 32) ,allVexNums/32768);
     generateIntersectionPoint<<<grid,block>>>(validEdgeArray,allVexNums,
                                               VertexArray,NodeArray,
                                               validVexAddress,vvalue,
                                               VertexBuffer);
     cudaDeviceSynchronize();
-
-    grid = (32,32);
 
     double mid12=cpuSecond();
     printf("Generate interpolate vertices takes:%lfs\n",mid12-mid11);
@@ -3789,14 +4019,16 @@ int main() {
 
 
     CoredVectorMeshData mesh;
+    std::unordered_map<long long,int> vertexIdx;
 
     insertTriangle(VertexBuffer,allVexNums,
                    TriangleBuffer,allTriNums,
-                   mesh);
+                   mesh,vertexIdx);
 
     // ----------------------------------------------------
 
-    ProcessLeafNodesAtOtherDepth<<<grid,block>>>(NodeArray,0,BaseAddressArray[maxDepth_h],
+    // the root has neither vertices nor faces
+    ProcessLeafNodesAtOtherDepth<<<grid,block>>>(NodeArray,1,BaseAddressArray[maxDepth_h],
                                                  VertexArray,vvalue,
                                                  hasSurfaceIntersection);
     cudaDeviceSynchronize();
@@ -3826,101 +4058,106 @@ int main() {
     CHECK(cudaMemset(SubdivideNode,0,nByte));
     thrust::device_ptr<OctNode> NodeArray_ptr=thrust::device_pointer_cast<OctNode>(NodeArray);
     thrust::device_ptr<OctNode> SubdivideNode_ptr=thrust::device_pointer_cast<OctNode>(SubdivideNode);
-    thrust::device_ptr<OctNode> SubdivideNode_end=thrust::copy_if(NodeArray_ptr,NodeArray_ptr+BaseAddressArray[maxDepth_h],SubdivideNode_ptr,ifSubdivide());
-    cudaDeviceSynchronize();
-
-    int SubdivideNum = SubdivideNode_end - SubdivideNode_ptr;
-
-    printf("Starting processing the subdivide node\n");
-
-    printf("SubdivideNum:%d\n",SubdivideNum);
-
-    int *SubdivideDepthBuffer=NULL;
-    nByte = 1ll * sizeof(int) * SubdivideNum;
-    CHECK(cudaMalloc((int**)&SubdivideDepthBuffer,nByte));
-
-    int *SubdivideDepthNum = NULL;
-    nByte = 1ll * sizeof(int) * (maxDepth_h+1) * SubdivideNum;
-    CHECK(cudaMalloc((int**)&SubdivideDepthNum,nByte));
-    CHECK(cudaMemset(SubdivideDepthNum,0,nByte));
-
-    precomputeSubdivideDepth<<<grid,block>>>(SubdivideNode,SubdivideNum,
-                                             DepthBuffer,
-                                             SubdivideDepthBuffer,
-                                             SubdivideDepthNum);
-    cudaDeviceSynchronize();
-
-    int SubdivideDepthCount[maxDepth_h+1];
-
-    thrust::device_ptr<int> SubdivideDepthNum_ptr = thrust::device_pointer_cast<int>(SubdivideDepthNum);
-    for(int i=0;i<=maxDepth_h;++i){
-        SubdivideDepthCount[i]=thrust::reduce(SubdivideDepthNum_ptr + i*SubdivideNum,SubdivideDepthNum_ptr + (i+1)*SubdivideNum);
-    }
-    cudaDeviceSynchronize();
-
-    cudaFree(SubdivideDepthNum);
-
-    int SubdivideDepthAddress[maxDepth_h+1];
-    SubdivideDepthAddress[0]=0;
-    for(int i=1;i<=maxDepth_h;++i){
-        SubdivideDepthAddress[i]=SubdivideDepthAddress[i-1]+SubdivideDepthCount[i-1];
-    }
-
-    int minSubdivideRootDepth;
-    CHECK(cudaMemcpy(&minSubdivideRootDepth,SubdivideDepthBuffer,sizeof(int),cudaMemcpyDeviceToHost));
-    int maxNodeNums = (qpow(8,(maxDepth_h-minSubdivideRootDepth+1) )-1 )/7;
-
-    EasyOctNode *SubdivideArray=NULL;
-    nByte = 1ll * sizeof(EasyOctNode) * maxNodeNums;
-    CHECK(cudaMalloc((EasyOctNode**)&SubdivideArray,nByte));
-
-    int *SubdivideArrayDepthBuffer=NULL;
-    nByte = 1ll * sizeof(int) * maxNodeNums;
-    CHECK(cudaMalloc((int**)&SubdivideArrayDepthBuffer,nByte));
-
-    Point3D<float> *SubdivideArrayCenterBuffer=NULL;
-    nByte = 1ll * sizeof(Point3D<float>) * maxNodeNums;
-    CHECK(cudaMalloc((Point3D<float>**)&SubdivideArrayCenterBuffer,nByte));
-
 
     int finerDepth = 3;
-    for(int i=0;i<SubdivideNum;++i){
+    // subdividing a leaf can lead the surface into another coarse leaf, so repeat until no leaf is left
+    while(true){
+        double round_st = cpuSecond();
+        thrust::device_ptr<OctNode> SubdivideNode_end=thrust::copy_if(NodeArray_ptr,NodeArray_ptr+BaseAddressArray[maxDepth_h],SubdivideNode_ptr,ifSubdivide());
+        cudaDeviceSynchronize();
+
+        int SubdivideNum = SubdivideNode_end - SubdivideNode_ptr;
+        if(SubdivideNum == 0) break;
+
+        printf("Starting processing the subdivide node\n");
+
+        printf("SubdivideNum:%d\n",SubdivideNum);
+
+        int *SubdivideDepthBuffer=NULL;
+        nByte = 1ll * sizeof(int) * SubdivideNum;
+        CHECK(cudaMalloc((int**)&SubdivideDepthBuffer,nByte));
+
+        int *SubdivideDepthNum = NULL;
+        nByte = 1ll * sizeof(int) * (maxDepth_h+1) * SubdivideNum;
+        CHECK(cudaMalloc((int**)&SubdivideDepthNum,nByte));
+        CHECK(cudaMemset(SubdivideDepthNum,0,nByte));
+
+        precomputeSubdivideDepth<<<grid,block>>>(SubdivideNode,SubdivideNum,
+                                                 DepthBuffer,
+                                                 SubdivideDepthBuffer,
+                                                 SubdivideDepthNum);
+        cudaDeviceSynchronize();
+
+        int SubdivideDepthCount[maxDepth_h+1];
+
+        thrust::device_ptr<int> SubdivideDepthNum_ptr = thrust::device_pointer_cast<int>(SubdivideDepthNum);
+        for(int i=0;i<=maxDepth_h;++i){
+            SubdivideDepthCount[i]=thrust::reduce(SubdivideDepthNum_ptr + i*SubdivideNum,SubdivideDepthNum_ptr + (i+1)*SubdivideNum);
+        }
+        cudaDeviceSynchronize();
+
+        cudaFree(SubdivideDepthNum);
+
+        int SubdivideDepthAddress[maxDepth_h+1];
+        SubdivideDepthAddress[0]=0;
+        for(int i=1;i<=maxDepth_h;++i){
+            SubdivideDepthAddress[i]=SubdivideDepthAddress[i-1]+SubdivideDepthCount[i-1];
+        }
+
+        int minSubdivideRootDepth;
+        CHECK(cudaMemcpy(&minSubdivideRootDepth,SubdivideDepthBuffer,sizeof(int),cudaMemcpyDeviceToHost));
+        int maxNodeNums = (qpow(8,(maxDepth_h-minSubdivideRootDepth+1) )-1 )/7;
+
+        EasyOctNode *SubdivideArray=NULL;
+        nByte = 1ll * sizeof(EasyOctNode) * maxNodeNums;
+        CHECK(cudaMalloc((EasyOctNode**)&SubdivideArray,nByte));
+
+        int *SubdivideArrayDepthBuffer=NULL;
+        nByte = 1ll * sizeof(int) * maxNodeNums;
+        CHECK(cudaMalloc((int**)&SubdivideArrayDepthBuffer,nByte));
+
+        Point3D<float> *SubdivideArrayCenterBuffer=NULL;
+        nByte = 1ll * sizeof(Point3D<float>) * maxNodeNums;
+        CHECK(cudaMalloc((Point3D<float>**)&SubdivideArrayCenterBuffer,nByte));
+
+
+        for(int i=0;i<SubdivideNum;++i){
 //        int rootDepth = SubdivideDepthBuffer[i];
-        int rootDepth;
-        CHECK(cudaMemcpy(&rootDepth,SubdivideDepthBuffer+i,sizeof(int),cudaMemcpyDeviceToHost));
-        if(rootDepth >= finerDepth){
-            break;
-        }
-        int SubdivideArray_sz = (qpow(8,(maxDepth_h-rootDepth+1) )-1 )/7;
-        int fixedDepthNodeNum[maxDepth+1]={0};
-        int nowNodeNum=1;
-        fixedDepthNodeNum[rootDepth-1]=0;
-        for(int j=rootDepth;j<=maxDepth_h;++j){
-            fixedDepthNodeNum[j]=nowNodeNum;
-            nowNodeNum<<=3;
-        }
-        int fixedDepthNodeAddress[maxDepth+1]={0};
-        fixedDepthNodeAddress[rootDepth-1]=0;
-        for(int j=rootDepth;j<=maxDepth_h;++j){
-            fixedDepthNodeAddress[j]=fixedDepthNodeAddress[j-1]+fixedDepthNodeNum[j-1];
+            int rootDepth;
+            CHECK(cudaMemcpy(&rootDepth,SubdivideDepthBuffer+i,sizeof(int),cudaMemcpyDeviceToHost));
+            if(rootDepth >= finerDepth){
+                break;
+            }
+            int SubdivideArray_sz = (qpow(8,(maxDepth_h-rootDepth+1) )-1 )/7;
+            int fixedDepthNodeNum[maxDepth+1]={0};
+            int nowNodeNum=1;
+            fixedDepthNodeNum[rootDepth-1]=0;
+            for(int j=rootDepth;j<=maxDepth_h;++j){
+                fixedDepthNodeNum[j]=nowNodeNum;
+                nowNodeNum<<=3;
+            }
+            int fixedDepthNodeAddress[maxDepth+1]={0};
+            fixedDepthNodeAddress[rootDepth-1]=0;
+            for(int j=rootDepth;j<=maxDepth_h;++j){
+                fixedDepthNodeAddress[j]=fixedDepthNodeAddress[j-1]+fixedDepthNodeNum[j-1];
 //            printf("%d %d\n",fixedDepthNodeNum[j-1],fixedDepthNodeAddress[j]);
-        }
+            }
 
-        OctNode rootNode;
-        CHECK(cudaMemcpy(&rootNode,&SubdivideNode[i],sizeof(OctNode),cudaMemcpyDeviceToHost));
-        int rootId;
-        rootId = rootNode.neighs[13];
-        int rootParent;
-        rootParent = rootNode.parent;
-        int rootKey = rootNode.key;
-        int rootSonKey =( rootKey >> (3 * (maxDepth-rootDepth)) ) & 7 ;
+            OctNode rootNode;
+            CHECK(cudaMemcpy(&rootNode,&SubdivideNode[i],sizeof(OctNode),cudaMemcpyDeviceToHost));
+            int rootId;
+            rootId = rootNode.neighs[13];
+            int rootParent;
+            rootParent = rootNode.parent;
+            int rootKey = rootNode.key;
+            int rootSonKey =( rootKey >> (3 * (maxDepth-rootDepth)) ) & 7 ;
 
-        nByte = 1ll * sizeof(EasyOctNode) * SubdivideArray_sz;
+            nByte = 1ll * sizeof(EasyOctNode) * SubdivideArray_sz;
 //        CHECK(cudaMalloc((EasyOctNode**)&SubdivideArray,nByte));
-        CHECK(cudaMemset(SubdivideArray,0,nByte));
+            CHECK(cudaMemset(SubdivideArray,0,nByte));
 
-        CHECK(cudaMemcpy(&NodeArray[rootParent].children[rootSonKey],&NodeArray_sz,sizeof(int),cudaMemcpyHostToDevice));
-        CHECK(cudaMemcpy(&SubdivideArray[0].parent,&rootParent,sizeof(int),cudaMemcpyHostToDevice));
+            CHECK(cudaMemcpy(&NodeArray[rootParent].children[rootSonKey],&NodeArray_sz,sizeof(int),cudaMemcpyHostToDevice));
+            CHECK(cudaMemcpy(&SubdivideArray[0].parent,&rootParent,sizeof(int),cudaMemcpyHostToDevice));
 
 //        int *SubdivideArrayDepthBuffer=NULL;
 //        nByte = 1ll * sizeof(int) * SubdivideArray_sz;
@@ -3930,96 +4167,96 @@ int main() {
 //        nByte = 1ll * sizeof(Point3D<float>) * SubdivideArray_sz;
 //        CHECK(cudaMalloc((Point3D<float>**)&SubdivideArrayCenterBuffer,nByte));
 
-        singleRebuildArray<<<grid,block>>>(NodeArray_sz,
-                                           SubdivideNode,SubdivideDepthBuffer,i,
-                                           SubdivideArray,SubdivideArray_sz,
-                                           SubdivideArrayDepthBuffer,SubdivideArrayCenterBuffer);
-        cudaDeviceSynchronize();
-
-
-        for(int j=rootDepth;j<=maxDepth_h;++j) {
-            computeRebuildNeighbor<<<grid, block>>>(SubdivideArray,fixedDepthNodeAddress[j],
-                                             fixedDepthNodeAddress[j] + fixedDepthNodeNum[j],
-                                             NodeArray,NodeArray_sz,
-                                             j);
+            singleRebuildArray<<<grid,block>>>(NodeArray_sz,
+                                               SubdivideNode,SubdivideDepthBuffer,i,
+                                               SubdivideArray,SubdivideArray_sz,
+                                               SubdivideArrayDepthBuffer,SubdivideArrayCenterBuffer);
             cudaDeviceSynchronize();
 
-        }
 
-        // ----------------------------------------------------
+            for(int j=rootDepth;j<=maxDepth_h;++j) {
+                computeRebuildNeighbor<<<grid, block>>>(SubdivideArray,fixedDepthNodeAddress[j],
+                                                 fixedDepthNodeAddress[j] + fixedDepthNodeNum[j],
+                                                 NodeArray,NodeArray_sz,
+                                                 j);
+                cudaDeviceSynchronize();
 
-        // preVertexArray
-        VertexNode *SubdividePreVertexArray = NULL;
-        nByte = 1ll * sizeof(VertexNode) * 8 * fixedDepthNodeNum[maxDepth_h];
-        CHECK(cudaMalloc((VertexNode**)&SubdividePreVertexArray,nByte));
-        CHECK(cudaMemset(SubdividePreVertexArray,0,nByte));
+            }
 
-        initSubdivideVertexOwner<<<grid,block>>>(NodeArray_sz,
-                                                 SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
-                                                 SubdividePreVertexArray,
-                                                 SubdivideArrayCenterBuffer);
-        cudaDeviceSynchronize();
+            // ----------------------------------------------------
+
+            // preVertexArray
+            VertexNode *SubdividePreVertexArray = NULL;
+            nByte = 1ll * sizeof(VertexNode) * 8 * fixedDepthNodeNum[maxDepth_h];
+            CHECK(cudaMalloc((VertexNode**)&SubdividePreVertexArray,nByte));
+            CHECK(cudaMemset(SubdividePreVertexArray,0,nByte));
+
+            initSubdivideVertexOwner<<<grid,block>>>(NodeArray_sz,
+                                                     SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
+                                                     SubdividePreVertexArray,
+                                                     SubdivideArrayCenterBuffer);
+            cudaDeviceSynchronize();
 
 
-        VertexNode *SubdivideVertexArray = NULL;
+            VertexNode *SubdivideVertexArray = NULL;
 //        nByte = 1ll * sizeof(VertexNode) * 8 * fixedDepthNodeNum[maxDepth_h];
-        CHECK(cudaMalloc((VertexNode**)&SubdivideVertexArray,nByte));
-        CHECK(cudaMemset(SubdivideVertexArray,0,nByte));
-        thrust::device_ptr<VertexNode> SubdividePreVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(SubdividePreVertexArray);
-        thrust::device_ptr<VertexNode> SubdivideVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(SubdivideVertexArray);
-        thrust::device_ptr<VertexNode> SubdivideVertexArray_end = thrust::copy_if(SubdividePreVertexArray_ptr, SubdividePreVertexArray_ptr + 8 * fixedDepthNodeNum[maxDepth_h],SubdivideVertexArray_ptr,validVertex());
-        cudaDeviceSynchronize();
+            CHECK(cudaMalloc((VertexNode**)&SubdivideVertexArray,nByte));
+            CHECK(cudaMemset(SubdivideVertexArray,0,nByte));
+            thrust::device_ptr<VertexNode> SubdividePreVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(SubdividePreVertexArray);
+            thrust::device_ptr<VertexNode> SubdivideVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(SubdivideVertexArray);
+            thrust::device_ptr<VertexNode> SubdivideVertexArray_end = thrust::copy_if(SubdividePreVertexArray_ptr, SubdividePreVertexArray_ptr + 8 * fixedDepthNodeNum[maxDepth_h],SubdivideVertexArray_ptr,validVertex());
+            cudaDeviceSynchronize();
 
-        cudaFree(SubdividePreVertexArray);
+            cudaFree(SubdividePreVertexArray);
 
-        int SubdivideVertexArray_sz = SubdivideVertexArray_end - SubdivideVertexArray_ptr;
+            int SubdivideVertexArray_sz = SubdivideVertexArray_end - SubdivideVertexArray_ptr;
 
 //        for(int j=0;j<10;++j){
 //            printf("%d owner:%d\n",j,SubdivideVertexArray[j].ownerNodeIdx);
 //        }
 
-        maintainSubdivideVertexNodePointer<<<grid,block>>>(SubdivideVertexArray,SubdivideVertexArray_sz,
-                                                           NodeArray_sz,
-                                                           SubdivideArray,
-                                                           CenterBuffer,
-                                                           SubdivideArrayCenterBuffer);
-        cudaDeviceSynchronize();
+            maintainSubdivideVertexNodePointer<<<grid,block>>>(SubdivideVertexArray,SubdivideVertexArray_sz,
+                                                               NodeArray_sz,
+                                                               SubdivideArray,
+                                                               CenterBuffer,
+                                                               SubdivideArrayCenterBuffer);
+            cudaDeviceSynchronize();
 
 
 
-        // ----------------------------------------------------
+            // ----------------------------------------------------
 
-        // preEdgeArray
-        EdgeNode *SubdividePreEdgeArray = NULL;
-        nByte = 1ll * sizeof(EdgeNode) * 12 * fixedDepthNodeNum[maxDepth_h];
-        CHECK(cudaMalloc((EdgeNode**)&SubdividePreEdgeArray,nByte));
-        CHECK(cudaMemset(SubdividePreEdgeArray,0,nByte));
+            // preEdgeArray
+            EdgeNode *SubdividePreEdgeArray = NULL;
+            nByte = 1ll * sizeof(EdgeNode) * 12 * fixedDepthNodeNum[maxDepth_h];
+            CHECK(cudaMalloc((EdgeNode**)&SubdividePreEdgeArray,nByte));
+            CHECK(cudaMemset(SubdividePreEdgeArray,0,nByte));
 
-        initSubdivideEdgeArray<<<grid,block>>>(SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
-                                               NodeArray_sz,
-                                               SubdividePreEdgeArray,
-                                               SubdivideArrayCenterBuffer);
-        cudaDeviceSynchronize();
+            initSubdivideEdgeArray<<<grid,block>>>(SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
+                                                   NodeArray_sz,
+                                                   SubdividePreEdgeArray,
+                                                   SubdivideArrayCenterBuffer);
+            cudaDeviceSynchronize();
 
-        EdgeNode *SubdivideEdgeArray=NULL;
-        CHECK(cudaMalloc((EdgeNode**)&SubdivideEdgeArray,nByte));
-        CHECK(cudaMemset(SubdivideEdgeArray,0,nByte));
+            EdgeNode *SubdivideEdgeArray=NULL;
+            CHECK(cudaMalloc((EdgeNode**)&SubdivideEdgeArray,nByte));
+            CHECK(cudaMemset(SubdivideEdgeArray,0,nByte));
 
-        thrust::device_ptr<EdgeNode> SubdividePreEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdividePreEdgeArray);
-        thrust::device_ptr<EdgeNode> SubdivideEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdivideEdgeArray);
-        thrust::device_ptr<EdgeNode> SubdivideEdgeArray_end = thrust::copy_if(SubdividePreEdgeArray_ptr,SubdividePreEdgeArray_ptr + 12 * fixedDepthNodeNum[maxDepth_h],SubdivideEdgeArray_ptr,validEdge());
-        cudaDeviceSynchronize();
+            thrust::device_ptr<EdgeNode> SubdividePreEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdividePreEdgeArray);
+            thrust::device_ptr<EdgeNode> SubdivideEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdivideEdgeArray);
+            thrust::device_ptr<EdgeNode> SubdivideEdgeArray_end = thrust::copy_if(SubdividePreEdgeArray_ptr,SubdividePreEdgeArray_ptr + 12 * fixedDepthNodeNum[maxDepth_h],SubdivideEdgeArray_ptr,validEdge());
+            cudaDeviceSynchronize();
 
-        cudaFree(SubdividePreEdgeArray);
+            cudaFree(SubdividePreEdgeArray);
 
-        int SubdivideEdgeArray_sz = SubdivideEdgeArray_end - SubdivideEdgeArray_ptr;
+            int SubdivideEdgeArray_sz = SubdivideEdgeArray_end - SubdivideEdgeArray_ptr;
 
-        maintainSubdivideEdgeNodePointer<<<grid,block>>>(SubdivideEdgeArray,SubdivideEdgeArray_sz,
-                                                         NodeArray_sz,
-                                                         SubdivideArray,
-                                                         CenterBuffer,
-                                                         SubdivideArrayCenterBuffer);
-        cudaDeviceSynchronize();
+            maintainSubdivideEdgeNodePointer<<<grid,block>>>(SubdivideEdgeArray,SubdivideEdgeArray_sz,
+                                                             NodeArray_sz,
+                                                             SubdivideArray,
+                                                             CenterBuffer,
+                                                             SubdivideArrayCenterBuffer);
+            cudaDeviceSynchronize();
 
 //        for(int j=0;j<15;++j){
 //            printf("%d owner:%d\n",j,SubdivideEdgeArray[j].ownerNodeIdx);
@@ -4046,299 +4283,303 @@ int main() {
 //            std::cout << std::endl;
 //        }
 
-        // ----------------------------------------------------
+            // ----------------------------------------------------
 
-        float *SubdivideVvalue = NULL;
-        nByte = 1ll * sizeof(float) * SubdivideVertexArray_sz;
-        CHECK(cudaMalloc((float**)&SubdivideVvalue,nByte));
-        CHECK(cudaMemset(SubdivideVvalue,0,nByte));
+            float *SubdivideVvalue = NULL;
+            nByte = 1ll * sizeof(float) * SubdivideVertexArray_sz;
+            CHECK(cudaMalloc((float**)&SubdivideVvalue,nByte));
+            CHECK(cudaMemset(SubdivideVvalue,0,nByte));
 
-        computeSubdivideVertexImplicitFunctionValue<<<grid,block>>>(SubdivideVertexArray,SubdivideVertexArray_sz,
-                                                                    SubdivideArray,rootId,
-                                                                    NodeArray,NodeArray_sz,
-                                                                    d_x,EncodedNodeIdxInFunction,
-                                                                    baseFunctions_d,
-                                                                    SubdivideVvalue,isoValue);
-        cudaDeviceSynchronize();
+            computeSubdivideVertexImplicitFunctionValue<<<grid,block>>>(SubdivideVertexArray,SubdivideVertexArray_sz,
+                                                                        SubdivideArray,rootId,
+                                                                        NodeArray,NodeArray_sz,
+                                                                        d_x,EncodedNodeIdxInFunction,
+                                                                        baseFunctions_d,
+                                                                        SubdivideVvalue,isoValue);
+            cudaDeviceSynchronize();
 
-        int *SubdivideVexNums=NULL;
-        nByte = 1ll * sizeof(int) * SubdivideEdgeArray_sz;
-        CHECK(cudaMalloc((int**)&SubdivideVexNums,nByte));
-        CHECK(cudaMemset(SubdivideVexNums,0,nByte));
+            int *SubdivideVexNums=NULL;
+            nByte = 1ll * sizeof(int) * SubdivideEdgeArray_sz;
+            CHECK(cudaMalloc((int**)&SubdivideVexNums,nByte));
+            CHECK(cudaMemset(SubdivideVexNums,0,nByte));
 
-        generateSubdivideVexNums<<<grid,block>>>(SubdivideEdgeArray,SubdivideEdgeArray_sz,
-                                                 NodeArray_sz,
-                                                 SubdivideArray,SubdivideVvalue,
-                                                 SubdivideVexNums);
-        cudaDeviceSynchronize();
+            generateSubdivideVexNums<<<grid,block>>>(SubdivideEdgeArray,SubdivideEdgeArray_sz,
+                                                     NodeArray_sz,
+                                                     SubdivideArray,SubdivideVvalue,
+                                                     SubdivideVexNums);
+            cudaDeviceSynchronize();
 
-        int *SubdivideVexAddress=NULL;
-        nByte = 1ll * sizeof(int) *SubdivideEdgeArray_sz;
-        CHECK(cudaMalloc((int**)&SubdivideVexAddress,nByte));
-        CHECK(cudaMemset(SubdivideVexAddress,0,nByte));
+            int *SubdivideVexAddress=NULL;
+            nByte = 1ll * sizeof(int) *SubdivideEdgeArray_sz;
+            CHECK(cudaMalloc((int**)&SubdivideVexAddress,nByte));
+            CHECK(cudaMemset(SubdivideVexAddress,0,nByte));
 
-        thrust::device_ptr<int> SubdivideVexNums_ptr = thrust::device_pointer_cast<int>(SubdivideVexNums);
-        thrust::device_ptr<int> SubdivideVexAddress_ptr = thrust::device_pointer_cast<int>(SubdivideVexAddress);
+            thrust::device_ptr<int> SubdivideVexNums_ptr = thrust::device_pointer_cast<int>(SubdivideVexNums);
+            thrust::device_ptr<int> SubdivideVexAddress_ptr = thrust::device_pointer_cast<int>(SubdivideVexAddress);
 
-        thrust::exclusive_scan(SubdivideVexNums_ptr,SubdivideVexNums_ptr + SubdivideEdgeArray_sz, SubdivideVexAddress_ptr);
-        cudaDeviceSynchronize();
+            thrust::exclusive_scan(SubdivideVexNums_ptr,SubdivideVexNums_ptr + SubdivideEdgeArray_sz, SubdivideVexAddress_ptr);
+            cudaDeviceSynchronize();
 
 //        int SubdivideLastVexAddr = SubdivideVexAddress[SubdivideEdgeArray_sz-1];
 //        int SubdivideLastVexNums = SubdivideVexNums[SubdivideEdgeArray_sz-1];
-        int SubdivideLastVexAddr;
-        int SubdivideLastVexNums;
-        CHECK(cudaMemcpy(&SubdivideLastVexAddr,SubdivideVexAddress+SubdivideEdgeArray_sz-1,sizeof(int),cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(&SubdivideLastVexNums,SubdivideVexNums+SubdivideEdgeArray_sz-1,sizeof(int),cudaMemcpyDeviceToHost));
+            int SubdivideLastVexAddr;
+            int SubdivideLastVexNums;
+            CHECK(cudaMemcpy(&SubdivideLastVexAddr,SubdivideVexAddress+SubdivideEdgeArray_sz-1,sizeof(int),cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(&SubdivideLastVexNums,SubdivideVexNums+SubdivideEdgeArray_sz-1,sizeof(int),cudaMemcpyDeviceToHost));
 
-        int SubdivideAllVexNums = SubdivideLastVexAddr + SubdivideLastVexNums;
+            int SubdivideAllVexNums = SubdivideLastVexAddr + SubdivideLastVexNums;
 
-        if(SubdivideAllVexNums == 0){
-            CHECK(cudaMemcpy(&NodeArray[rootParent].children[rootSonKey],&rootId,sizeof(int),cudaMemcpyHostToDevice));
+            if(SubdivideAllVexNums == 0){
+                restoreSubdivideNode<<<grid,block>>>(SubdivideNode,i,i+1,SubdivideDepthBuffer,NodeArray);
+                cudaDeviceSynchronize();
+                cudaFree(SubdivideVertexArray);
+                cudaFree(SubdivideEdgeArray);
+                cudaFree(SubdivideVvalue);
+                cudaFree(SubdivideVexNums);
+                cudaFree(SubdivideVexAddress);
+                continue;
+            }
+
+            int *SubdivideTriNums=NULL;
+            nByte = 1ll * sizeof(int) * fixedDepthNodeNum[maxDepth_h];
+            CHECK(cudaMalloc((int**)&SubdivideTriNums,nByte));
+            CHECK(cudaMemset(SubdivideTriNums,0,nByte));
+
+            int *SubdivideCubeCatagory = NULL;
+            nByte = 1ll * sizeof(int) * fixedDepthNodeNum[maxDepth_h];
+            CHECK(cudaMalloc((int**)&SubdivideCubeCatagory,nByte));
+            CHECK(cudaMemset(SubdivideCubeCatagory,0,nByte));
+
+            generateTriNums<<<grid,block>>>(SubdivideArray,
+                                            fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
+                                            SubdivideVvalue,
+                                            SubdivideTriNums,SubdivideCubeCatagory);
+            cudaDeviceSynchronize();
+
+            int *SubdivideTriAddress=NULL;
+            nByte = 1ll * sizeof(int) * fixedDepthNodeNum[maxDepth_h];
+            CHECK(cudaMalloc((int**)&SubdivideTriAddress,nByte));
+            CHECK(cudaMemset(SubdivideTriAddress,0,nByte));
+
+            thrust::device_ptr<int> SubdivideTriNums_ptr = thrust::device_pointer_cast<int>(SubdivideTriNums);
+            thrust::device_ptr<int> SubdivideTriAddress_ptr = thrust::device_pointer_cast<int>(SubdivideTriAddress);
+
+            thrust::exclusive_scan(SubdivideTriNums_ptr,SubdivideTriNums_ptr + fixedDepthNodeNum[maxDepth_h],SubdivideTriAddress_ptr);
+            cudaDeviceSynchronize();
+
+            Point3D<float> *SubdivideVertexBuffer = NULL;
+            nByte = 1ll * sizeof(Point3D<float>) * SubdivideAllVexNums;
+            CHECK(cudaMallocManaged((Point3D<float>**)&SubdivideVertexBuffer,nByte));
+
+            EdgeNode * SubdivideValidEdgeArray = NULL;
+            nByte = 1ll * sizeof(EdgeNode) * SubdivideAllVexNums;
+            CHECK(cudaMalloc((EdgeNode**)&SubdivideValidEdgeArray,nByte));
+            thrust::device_ptr<EdgeNode> SubdivideValidEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdivideValidEdgeArray);
+            SubdivideEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdivideEdgeArray);
+            thrust::device_ptr<EdgeNode> SubdivideValidEdgeArray_end = thrust::copy_if(SubdivideEdgeArray_ptr,SubdivideEdgeArray_ptr + SubdivideEdgeArray_sz,SubdivideVexNums_ptr,SubdivideValidEdgeArray_ptr,validVexNums());
+            cudaDeviceSynchronize();
+
+            int *SubdivideValidVexAddress = NULL;
+            nByte = 1ll * sizeof(int) * SubdivideAllVexNums;
+            CHECK(cudaMalloc((int**)&SubdivideValidVexAddress,nByte));
+            thrust::device_ptr<int> SubdivideValidVexAddress_ptr = thrust::device_pointer_cast<int>(SubdivideValidVexAddress);
+            thrust::device_ptr<int> SubdivideValidVexAddress_end = thrust::copy_if(SubdivideVexAddress_ptr,SubdivideVexAddress_ptr + SubdivideEdgeArray_sz,SubdivideVexNums_ptr,SubdivideValidVexAddress_ptr,validVexNums());
+            cudaDeviceSynchronize();
+
+//        grid = (std::min(SubdivideAllVexNums / 1024 , 32) ,SubdivideAllVexNums/32768);
+            generateSubdivideIntersectionPoint<<<grid,block>>>(SubdivideValidEdgeArray,SubdivideAllVexNums,
+                                                               SubdivideVertexArray,SubdivideArray,
+                                                               NodeArray_sz,
+                                                               SubdivideValidVexAddress,SubdivideVvalue,
+                                                               SubdivideVertexBuffer);
+            cudaDeviceSynchronize();
+
+            cudaFree(SubdivideValidEdgeArray);
+            cudaFree(SubdivideValidVexAddress);
+
+
+//        int SubdivideLastTriAddr = SubdivideTriAddress[fixedDepthNodeNum[maxDepth_h]-1];
+//        int SubdivideLastTriNums = SubdivideTriNums[fixedDepthNodeNum[maxDepth_h]-1];
+            int SubdivideLastTriAddr;
+            int SubdivideLastTriNums;
+            CHECK(cudaMemcpy(&SubdivideLastTriAddr,SubdivideTriAddress+fixedDepthNodeNum[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(&SubdivideLastTriNums,SubdivideTriNums+fixedDepthNodeNum[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
+            int SubdivideAllTriNums = SubdivideLastTriAddr + SubdivideLastTriNums;
+
+
+            int *SubdivideTriangleBuffer=NULL;
+            nByte = 1ll * sizeof(int) * 3 * SubdivideAllTriNums;
+            CHECK(cudaMallocManaged((int**)&SubdivideTriangleBuffer,nByte));
+
+            generateSubdivideTrianglePos<<<grid,block>>>(SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
+                                                         SubdivideTriNums,SubdivideCubeCatagory,
+                                                         SubdivideVexAddress,
+                                                         SubdivideTriAddress,SubdivideTriangleBuffer);
+            cudaDeviceSynchronize();
+
+
+            insertTriangle(SubdivideVertexBuffer,SubdivideAllVexNums,
+                           SubdivideTriangleBuffer,SubdivideAllTriNums,
+                           mesh,vertexIdx);
+
+//        printf("SubdivideAllVexNums:%d SubdivideAllTriNums:%d\n",SubdivideAllVexNums,SubdivideAllTriNums);
+
+            markCrossedCoarseLeaf<<<grid,block>>>(SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
+                                                  SubdivideCubeCatagory,
+                                                  NodeArray,NodeArray_sz);
+            restoreSubdivideNode<<<grid,block>>>(SubdivideNode,i,i+1,SubdivideDepthBuffer,NodeArray);
+            cudaDeviceSynchronize();
             cudaFree(SubdivideVertexArray);
             cudaFree(SubdivideEdgeArray);
             cudaFree(SubdivideVvalue);
             cudaFree(SubdivideVexNums);
             cudaFree(SubdivideVexAddress);
-            continue;
+            cudaFree(SubdivideTriNums);
+            cudaFree(SubdivideCubeCatagory);
+            cudaFree(SubdivideTriAddress);
+            cudaFree(SubdivideVertexBuffer);
+            cudaFree(SubdivideTriangleBuffer);
         }
 
-        int *SubdivideTriNums=NULL;
-        nByte = 1ll * sizeof(int) * fixedDepthNodeNum[maxDepth_h];
-        CHECK(cudaMalloc((int**)&SubdivideTriNums,nByte));
-        CHECK(cudaMemset(SubdivideTriNums,0,nByte));
+        cudaFree(SubdivideArray);
+        cudaFree(SubdivideArrayCenterBuffer);
+        cudaFree(SubdivideArrayDepthBuffer);
 
-        int *SubdivideCubeCatagory = NULL;
-        nByte = 1ll * sizeof(int) * fixedDepthNodeNum[maxDepth_h];
-        CHECK(cudaMalloc((int**)&SubdivideCubeCatagory,nByte));
-        CHECK(cudaMemset(SubdivideCubeCatagory,0,nByte));
+        double mid14 = cpuSecond();
+        printf("GPU processing coarse subdivide nodes takes %lfs\n",mid14-round_st);
 
-        generateTriNums<<<grid,block>>>(SubdivideArray,
-                                        fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
-                                        SubdivideVvalue,
-                                        SubdivideTriNums,SubdivideCubeCatagory);
-        cudaDeviceSynchronize();
+        for(int i = finerDepth;i<maxDepth_h;++i) {
+            int *fixedDepthNums = NULL;
+            int finerDepthStart = SubdivideDepthAddress[i];
+            int finerSubdivideNum = SubdivideDepthCount[i];
+            if(finerSubdivideNum == 0) continue;
+            printf("Start the %d depth finer subdivide nodes processing\n",i);
+            nByte = 1ll * sizeof(int) * finerSubdivideNum * maxDepth_h;
+            CHECK(cudaMalloc((int **) &fixedDepthNums, nByte));
+            CHECK(cudaMemset(fixedDepthNums, 0, nByte));
 
-        int *SubdivideTriAddress=NULL;
-        nByte = 1ll * sizeof(int) * fixedDepthNodeNum[maxDepth_h];
-        CHECK(cudaMalloc((int**)&SubdivideTriAddress,nByte));
-        CHECK(cudaMemset(SubdivideTriAddress,0,nByte));
+            initFixedDepthNums<<<grid, block>>>(SubdivideNode, finerDepthStart, finerDepthStart + finerSubdivideNum,
+                                                SubdivideDepthBuffer,
+                                                fixedDepthNums);
+            cudaDeviceSynchronize();
 
-        thrust::device_ptr<int> SubdivideTriNums_ptr = thrust::device_pointer_cast<int>(SubdivideTriNums);
-        thrust::device_ptr<int> SubdivideTriAddress_ptr = thrust::device_pointer_cast<int>(SubdivideTriAddress);
+            thrust::device_ptr<int> fixedDepthNums_ptr = thrust::device_pointer_cast<int>(fixedDepthNums);
+            int rebuildNums = thrust::reduce(fixedDepthNums_ptr, fixedDepthNums_ptr + finerSubdivideNum * maxDepth_h);
+            cudaDeviceSynchronize();
 
-        thrust::exclusive_scan(SubdivideTriNums_ptr,SubdivideTriNums_ptr + fixedDepthNodeNum[maxDepth_h],SubdivideTriAddress_ptr);
-        cudaDeviceSynchronize();
+            int depthNodeCount[maxDepth_h + 1];
+            depthNodeCount[0] = 0;
+            for (int depth = 1; depth <= maxDepth_h; ++depth) {
+                depthNodeCount[depth] = thrust::reduce(fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
+                                                       fixedDepthNums_ptr + depth * finerSubdivideNum);
+            }
+            cudaDeviceSynchronize();
 
-        Point3D<float> *SubdivideVertexBuffer = NULL;
-        nByte = 1ll * sizeof(Point3D<float>) * SubdivideAllVexNums;
-        CHECK(cudaMallocManaged((Point3D<float>**)&SubdivideVertexBuffer,nByte));
-
-        EdgeNode * SubdivideValidEdgeArray = NULL;
-        nByte = 1ll * sizeof(EdgeNode) * SubdivideAllVexNums;
-        CHECK(cudaMalloc((EdgeNode**)&SubdivideValidEdgeArray,nByte));
-        thrust::device_ptr<EdgeNode> SubdivideValidEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdivideValidEdgeArray);
-        SubdivideEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(SubdivideEdgeArray);
-        thrust::device_ptr<EdgeNode> SubdivideValidEdgeArray_end = thrust::copy_if(SubdivideEdgeArray_ptr,SubdivideEdgeArray_ptr + SubdivideEdgeArray_sz,SubdivideVexNums_ptr,SubdivideValidEdgeArray_ptr,validVexNums());
-        cudaDeviceSynchronize();
-
-        int *SubdivideValidVexAddress = NULL;
-        nByte = 1ll * sizeof(int) * SubdivideAllVexNums;
-        CHECK(cudaMalloc((int**)&SubdivideValidVexAddress,nByte));
-        thrust::device_ptr<int> SubdivideValidVexAddress_ptr = thrust::device_pointer_cast<int>(SubdivideValidVexAddress);
-        thrust::device_ptr<int> SubdivideValidVexAddress_end = thrust::copy_if(SubdivideVexAddress_ptr,SubdivideVexAddress_ptr + SubdivideEdgeArray_sz,SubdivideVexNums_ptr,SubdivideValidVexAddress_ptr,validVexNums());
-        cudaDeviceSynchronize();
-
-//        grid = (std::min(SubdivideAllVexNums / 1024 , 32) ,SubdivideAllVexNums/32768);
-        generateSubdivideIntersectionPoint<<<grid,block>>>(SubdivideValidEdgeArray,SubdivideAllVexNums,
-                                                           SubdivideVertexArray,SubdivideArray,
-                                                           NodeArray_sz,
-                                                           SubdivideValidVexAddress,SubdivideVvalue,
-                                                           SubdivideVertexBuffer);
-        cudaDeviceSynchronize();
-
-        cudaFree(SubdivideValidEdgeArray);
-        cudaFree(SubdivideValidVexAddress);
-
-
-//        int SubdivideLastTriAddr = SubdivideTriAddress[fixedDepthNodeNum[maxDepth_h]-1];
-//        int SubdivideLastTriNums = SubdivideTriNums[fixedDepthNodeNum[maxDepth_h]-1];
-        int SubdivideLastTriAddr;
-        int SubdivideLastTriNums;
-        CHECK(cudaMemcpy(&SubdivideLastTriAddr,SubdivideTriAddress+fixedDepthNodeNum[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(&SubdivideLastTriNums,SubdivideTriNums+fixedDepthNodeNum[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
-        int SubdivideAllTriNums = SubdivideLastTriAddr + SubdivideLastTriNums;
-
-
-        int *SubdivideTriangleBuffer=NULL;
-        nByte = 1ll * sizeof(int) * 3 * SubdivideAllTriNums;
-        CHECK(cudaMallocManaged((int**)&SubdivideTriangleBuffer,nByte));
-
-        generateSubdivideTrianglePos<<<grid,block>>>(SubdivideArray,fixedDepthNodeAddress[maxDepth_h],SubdivideArray_sz,
-                                                     SubdivideTriNums,SubdivideCubeCatagory,
-                                                     SubdivideVexAddress,
-                                                     SubdivideTriAddress,SubdivideTriangleBuffer);
-        cudaDeviceSynchronize();
-
-
-        insertTriangle(SubdivideVertexBuffer,SubdivideAllVexNums,
-                       SubdivideTriangleBuffer,SubdivideAllTriNums,
-                       mesh);
-
-//        printf("SubdivideAllVexNums:%d SubdivideAllTriNums:%d\n",SubdivideAllVexNums,SubdivideAllTriNums);
-
-
-
-        CHECK(cudaMemcpy(&NodeArray[rootParent].children[rootSonKey],&rootId,sizeof(int),cudaMemcpyHostToDevice));
-        cudaFree(SubdivideVertexArray);
-        cudaFree(SubdivideEdgeArray);
-        cudaFree(SubdivideVvalue);
-        cudaFree(SubdivideVexNums);
-        cudaFree(SubdivideVexAddress);
-        cudaFree(SubdivideTriNums);
-        cudaFree(SubdivideCubeCatagory);
-        cudaFree(SubdivideTriAddress);
-        cudaFree(SubdivideVertexBuffer);
-        cudaFree(SubdivideTriangleBuffer);
-    }
-
-    cudaFree(SubdivideArray);
-    cudaFree(SubdivideArrayCenterBuffer);
-    cudaFree(SubdivideArrayDepthBuffer);
-
-    double mid14 = cpuSecond();
-    printf("GPU processing coarse subdivide nodes takes %lfs\n",mid14-mid13);
-
-    for(int i = finerDepth;i<maxDepth_h;++i) {
-        printf("Start the %d depth finer subdivide nodes processing\n",i);
-        int *fixedDepthNums = NULL;
-        int finerDepthStart = SubdivideDepthAddress[i];
-        int finerSubdivideNum = SubdivideDepthCount[i];
-        nByte = 1ll * sizeof(int) * finerSubdivideNum * maxDepth_h;
-        CHECK(cudaMalloc((int **) &fixedDepthNums, nByte));
-        CHECK(cudaMemset(fixedDepthNums, 0, nByte));
-
-        initFixedDepthNums<<<grid, block>>>(SubdivideNode, finerDepthStart, finerDepthStart + finerSubdivideNum,
-                                            SubdivideDepthBuffer,
-                                            fixedDepthNums);
-        cudaDeviceSynchronize();
-
-        thrust::device_ptr<int> fixedDepthNums_ptr = thrust::device_pointer_cast<int>(fixedDepthNums);
-        int rebuildNums = thrust::reduce(fixedDepthNums_ptr, fixedDepthNums_ptr + finerSubdivideNum * maxDepth_h);
-        cudaDeviceSynchronize();
-
-        int depthNodeCount[maxDepth_h + 1];
-        depthNodeCount[0] = 0;
-        for (int depth = 1; depth <= maxDepth_h; ++depth) {
-            depthNodeCount[depth] = thrust::reduce(fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
-                                                   fixedDepthNums_ptr + depth * finerSubdivideNum);
-        }
-        cudaDeviceSynchronize();
-
-        int depthNodeAddress[maxDepth_h + 1];
-        depthNodeAddress[0] = 0;
-        for (int depth = 1; depth <= maxDepth_h; ++depth) {
-            depthNodeAddress[depth] = depthNodeAddress[depth - 1] + depthNodeCount[depth - 1];
+            int depthNodeAddress[maxDepth_h + 1];
+            depthNodeAddress[0] = 0;
+            for (int depth = 1; depth <= maxDepth_h; ++depth) {
+                depthNodeAddress[depth] = depthNodeAddress[depth - 1] + depthNodeCount[depth - 1];
 //            printf("%d %d %d\n", depth, depthNodeAddress[depth], depthNodeCount[depth]);
-        }
+            }
 //        printf("rebuildNums:%d\n", rebuildNums);
 
-        int *depthNodeAddress_d = NULL;
-        nByte = 1ll * sizeof(int) * (maxDepth_h + 1);
-        CHECK(cudaMalloc((int **) &depthNodeAddress_d, nByte));
-        CHECK(cudaMemcpy(depthNodeAddress_d, depthNodeAddress, nByte, cudaMemcpyHostToDevice));
+            int *depthNodeAddress_d = NULL;
+            nByte = 1ll * sizeof(int) * (maxDepth_h + 1);
+            CHECK(cudaMalloc((int **) &depthNodeAddress_d, nByte));
+            CHECK(cudaMemcpy(depthNodeAddress_d, depthNodeAddress, nByte, cudaMemcpyHostToDevice));
 
-        int *fixedDepthAddress = NULL;
-        nByte = 1ll * sizeof(int) * finerSubdivideNum * maxDepth_h;
-        CHECK(cudaMalloc((int **) &fixedDepthAddress, nByte));
-        CHECK(cudaMemset(fixedDepthAddress, 0, nByte));
-        for (int depth = 1; depth <= maxDepth_h; ++depth) {
-            thrust::device_ptr<int> fixedDepthAddress_ptr = thrust::device_pointer_cast<int>(
-                    fixedDepthAddress + (depth - 1) * finerSubdivideNum);
-            thrust::exclusive_scan(fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
-                                   fixedDepthNums_ptr + depth * finerSubdivideNum, fixedDepthAddress_ptr);
-            cudaDeviceSynchronize();
-        }
+            int *fixedDepthAddress = NULL;
+            nByte = 1ll * sizeof(int) * finerSubdivideNum * maxDepth_h;
+            CHECK(cudaMalloc((int **) &fixedDepthAddress, nByte));
+            CHECK(cudaMemset(fixedDepthAddress, 0, nByte));
+            for (int depth = 1; depth <= maxDepth_h; ++depth) {
+                thrust::device_ptr<int> fixedDepthAddress_ptr = thrust::device_pointer_cast<int>(
+                        fixedDepthAddress + (depth - 1) * finerSubdivideNum);
+                thrust::exclusive_scan(fixedDepthNums_ptr + (depth - 1) * finerSubdivideNum,
+                                       fixedDepthNums_ptr + depth * finerSubdivideNum, fixedDepthAddress_ptr);
+                cudaDeviceSynchronize();
+            }
 
-        EasyOctNode *RebuildArray = NULL;
-        long long nBytell = 1ll * sizeof(EasyOctNode) * rebuildNums;
-        CHECK(cudaMalloc((EasyOctNode **) &RebuildArray, nBytell));
-        CHECK(cudaMemset(RebuildArray, 0, nBytell));
+            EasyOctNode *RebuildArray = NULL;
+            long long nBytell = 1ll * sizeof(EasyOctNode) * rebuildNums;
+            CHECK(cudaMalloc((EasyOctNode **) &RebuildArray, nBytell));
+            CHECK(cudaMemset(RebuildArray, 0, nBytell));
 
-        int *RebuildDepthBuffer = NULL;
-        nBytell = 1ll * sizeof(int) * rebuildNums;
-        CHECK(cudaMalloc((int **) &RebuildDepthBuffer, nBytell));
+            int *RebuildDepthBuffer = NULL;
+            nBytell = 1ll * sizeof(int) * rebuildNums;
+            CHECK(cudaMalloc((int **) &RebuildDepthBuffer, nBytell));
 
-        Point3D<float> *RebuildCenterBuffer = NULL;
-        nBytell = 1ll * sizeof(Point3D<float>) * rebuildNums;
-        CHECK(cudaMalloc((Point3D<float> **) &RebuildCenterBuffer, nBytell));
+            Point3D<float> *RebuildCenterBuffer = NULL;
+            nBytell = 1ll * sizeof(Point3D<float>) * rebuildNums;
+            CHECK(cudaMalloc((Point3D<float> **) &RebuildCenterBuffer, nBytell));
 
-        int *ReplaceNodeId = NULL;
-        nBytell = 1ll * sizeof(int) * rebuildNums;
-        CHECK(cudaMalloc((int **) &ReplaceNodeId, nBytell));
+            int *ReplaceNodeId = NULL;
+            nBytell = 1ll * sizeof(int) * rebuildNums;
+            CHECK(cudaMalloc((int **) &ReplaceNodeId, nBytell));
 
-        int *IsRoot = NULL;
-        nBytell = 1ll * sizeof(int) * rebuildNums;
-        CHECK(cudaMalloc((int **) &IsRoot, nBytell));
-        CHECK(cudaMemset(IsRoot, 0, nBytell));
-
-
-        wholeRebuildArray<<<grid, block>>>(SubdivideNode, finerDepthStart, finerDepthStart + finerSubdivideNum,
-                                           NodeArray, NodeArray_sz,
-                                           SubdivideDepthBuffer,
-                                           depthNodeAddress_d, fixedDepthAddress,
-                                           RebuildArray,
-                                           RebuildDepthBuffer, RebuildCenterBuffer,
-                                           ReplaceNodeId, IsRoot);
-        cudaDeviceSynchronize();
+            int *IsRoot = NULL;
+            nBytell = 1ll * sizeof(int) * rebuildNums;
+            CHECK(cudaMalloc((int **) &IsRoot, nBytell));
+            CHECK(cudaMemset(IsRoot, 0, nBytell));
 
 
-        for (int j = finerDepth; j <= maxDepth_h; ++j) {
-            computeRebuildNeighbor<<<grid, block>>>(RebuildArray, depthNodeAddress[j],
-                                                    depthNodeAddress[j] + depthNodeCount[j],
-                                                    NodeArray, NodeArray_sz,
-                                                    j);
+            wholeRebuildArray<<<grid, block>>>(SubdivideNode, finerDepthStart, finerDepthStart + finerSubdivideNum,
+                                               NodeArray, NodeArray_sz,
+                                               SubdivideDepthBuffer,
+                                               depthNodeAddress_d, fixedDepthAddress,
+                                               RebuildArray,
+                                               RebuildDepthBuffer, RebuildCenterBuffer,
+                                               ReplaceNodeId, IsRoot);
             cudaDeviceSynchronize();
 
-        }
 
-        // preVertexArray
-        VertexNode *RebuildPreVertexArray = NULL;
-        nByte = 1ll * sizeof(VertexNode) * 8 * depthNodeCount[maxDepth_h];
-        CHECK(cudaMalloc((VertexNode **) &RebuildPreVertexArray, nByte));
-        CHECK(cudaMemset(RebuildPreVertexArray, 0, nByte));
+            for (int j = finerDepth; j <= maxDepth_h; ++j) {
+                computeRebuildNeighbor<<<grid, block>>>(RebuildArray, depthNodeAddress[j],
+                                                        depthNodeAddress[j] + depthNodeCount[j],
+                                                        NodeArray, NodeArray_sz,
+                                                        j);
+                cudaDeviceSynchronize();
 
-        initSubdivideVertexOwner<<<grid, block>>>(NodeArray_sz,
-                                                  RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
-                                                  RebuildPreVertexArray,
-                                                  RebuildCenterBuffer);
-        cudaDeviceSynchronize();
+            }
 
-        VertexNode *RebuildVertexArray = NULL;
-        CHECK(cudaMalloc((VertexNode **) &RebuildVertexArray, nByte));
-        CHECK(cudaMemset(RebuildVertexArray, 0, nByte));
-        thrust::device_ptr<VertexNode> RebuildPreVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(
-                RebuildPreVertexArray);
-        thrust::device_ptr<VertexNode> RebuildVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(
-                RebuildVertexArray);
-        thrust::device_ptr<VertexNode> RebuildVertexArray_end = thrust::copy_if(RebuildPreVertexArray_ptr,
-                                                                                RebuildPreVertexArray_ptr +
-                                                                                8 * depthNodeCount[maxDepth_h],
-                                                                                RebuildVertexArray_ptr, validVertex());
-        cudaDeviceSynchronize();
+            // preVertexArray
+            VertexNode *RebuildPreVertexArray = NULL;
+            nByte = 1ll * sizeof(VertexNode) * 8 * depthNodeCount[maxDepth_h];
+            CHECK(cudaMalloc((VertexNode **) &RebuildPreVertexArray, nByte));
+            CHECK(cudaMemset(RebuildPreVertexArray, 0, nByte));
 
-        cudaFree(RebuildPreVertexArray);
+            initSubdivideVertexOwner<<<grid, block>>>(NodeArray_sz,
+                                                      RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
+                                                      RebuildPreVertexArray,
+                                                      RebuildCenterBuffer);
+            cudaDeviceSynchronize();
 
-        int RebuildVertexArray_sz = RebuildVertexArray_end - RebuildVertexArray_ptr;
+            VertexNode *RebuildVertexArray = NULL;
+            CHECK(cudaMalloc((VertexNode **) &RebuildVertexArray, nByte));
+            CHECK(cudaMemset(RebuildVertexArray, 0, nByte));
+            thrust::device_ptr<VertexNode> RebuildPreVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(
+                    RebuildPreVertexArray);
+            thrust::device_ptr<VertexNode> RebuildVertexArray_ptr = thrust::device_pointer_cast<VertexNode>(
+                    RebuildVertexArray);
+            thrust::device_ptr<VertexNode> RebuildVertexArray_end = thrust::copy_if(RebuildPreVertexArray_ptr,
+                                                                                    RebuildPreVertexArray_ptr +
+                                                                                    8 * depthNodeCount[maxDepth_h],
+                                                                                    RebuildVertexArray_ptr, validVertex());
+            cudaDeviceSynchronize();
+
+            cudaFree(RebuildPreVertexArray);
+
+            int RebuildVertexArray_sz = RebuildVertexArray_end - RebuildVertexArray_ptr;
 
 //        printf("RebuildVertexArray_sz:%d\n", RebuildVertexArray_sz);
 
 
-        maintainSubdivideVertexNodePointer<<<grid, block>>>(RebuildVertexArray, RebuildVertexArray_sz,
-                                                            NodeArray_sz,
-                                                            RebuildArray,
-                                                            CenterBuffer,
-                                                            RebuildCenterBuffer);
-        cudaDeviceSynchronize();
+            maintainSubdivideVertexNodePointer<<<grid, block>>>(RebuildVertexArray, RebuildVertexArray_sz,
+                                                                NodeArray_sz,
+                                                                RebuildArray,
+                                                                CenterBuffer,
+                                                                RebuildCenterBuffer);
+            cudaDeviceSynchronize();
 
 //    for (int t = depthNodeAddress[maxDepth_h]; t < depthNodeAddress[maxDepth_h]+10; ++t) {
 //        std::cout << t<<std::endl;
@@ -4359,209 +4600,220 @@ int main() {
 //    }
 
 
-        // preEdgeArray
-        EdgeNode *RebuildPreEdgeArray = NULL;
-        nByte = 1ll * sizeof(EdgeNode) * 12 * depthNodeCount[maxDepth_h];
-        CHECK(cudaMalloc((EdgeNode **) &RebuildPreEdgeArray, nByte));
-        CHECK(cudaMemset(RebuildPreEdgeArray, 0, nByte));
+            // preEdgeArray
+            EdgeNode *RebuildPreEdgeArray = NULL;
+            nByte = 1ll * sizeof(EdgeNode) * 12 * depthNodeCount[maxDepth_h];
+            CHECK(cudaMalloc((EdgeNode **) &RebuildPreEdgeArray, nByte));
+            CHECK(cudaMemset(RebuildPreEdgeArray, 0, nByte));
 
-        initSubdivideEdgeArray<<<grid, block>>>(RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
-                                                NodeArray_sz,
-                                                RebuildPreEdgeArray,
-                                                RebuildCenterBuffer);
-        cudaDeviceSynchronize();
+            initSubdivideEdgeArray<<<grid, block>>>(RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
+                                                    NodeArray_sz,
+                                                    RebuildPreEdgeArray,
+                                                    RebuildCenterBuffer);
+            cudaDeviceSynchronize();
 
-        EdgeNode *RebuildEdgeArray = NULL;
-        CHECK(cudaMalloc((EdgeNode **) &RebuildEdgeArray, nByte));
-        CHECK(cudaMemset(RebuildEdgeArray, 0, nByte));
+            EdgeNode *RebuildEdgeArray = NULL;
+            CHECK(cudaMalloc((EdgeNode **) &RebuildEdgeArray, nByte));
+            CHECK(cudaMemset(RebuildEdgeArray, 0, nByte));
 
-        thrust::device_ptr<EdgeNode> RebuildPreEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(
-                RebuildPreEdgeArray);
-        thrust::device_ptr<EdgeNode> RebuildEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(RebuildEdgeArray);
-        thrust::device_ptr<EdgeNode> RebuildEdgeArray_end = thrust::copy_if(RebuildPreEdgeArray_ptr,
-                                                                            RebuildPreEdgeArray_ptr +
-                                                                            12 * depthNodeCount[maxDepth_h],
-                                                                            RebuildEdgeArray_ptr, validEdge());
-        cudaDeviceSynchronize();
+            thrust::device_ptr<EdgeNode> RebuildPreEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(
+                    RebuildPreEdgeArray);
+            thrust::device_ptr<EdgeNode> RebuildEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(RebuildEdgeArray);
+            thrust::device_ptr<EdgeNode> RebuildEdgeArray_end = thrust::copy_if(RebuildPreEdgeArray_ptr,
+                                                                                RebuildPreEdgeArray_ptr +
+                                                                                12 * depthNodeCount[maxDepth_h],
+                                                                                RebuildEdgeArray_ptr, validEdge());
+            cudaDeviceSynchronize();
 
-        cudaFree(RebuildPreEdgeArray);
+            cudaFree(RebuildPreEdgeArray);
 
-        int RebuildEdgeArray_sz = RebuildEdgeArray_end - RebuildEdgeArray_ptr;
-
-
-        maintainSubdivideEdgeNodePointer<<<grid, block>>>(RebuildEdgeArray, RebuildEdgeArray_sz,
-                                                          NodeArray_sz,
-                                                          RebuildArray,
-                                                          CenterBuffer,
-                                                          RebuildCenterBuffer);
-        cudaDeviceSynchronize();
+            int RebuildEdgeArray_sz = RebuildEdgeArray_end - RebuildEdgeArray_ptr;
 
 
-        float *RebuildVvalue = NULL;
-        nByte = 1ll * sizeof(float) * RebuildVertexArray_sz;
-        CHECK(cudaMalloc((float **) &RebuildVvalue, nByte));
-        CHECK(cudaMemset(RebuildVvalue, 0, nByte));
-
-        computeSubdivideVertexImplicitFunctionValue<<<grid, block>>>(RebuildVertexArray, RebuildVertexArray_sz,
-                                                                     RebuildArray, ReplaceNodeId, IsRoot,
-                                                                     NodeArray, NodeArray_sz,
-                                                                     d_x, EncodedNodeIdxInFunction,
-                                                                     baseFunctions_d,
-                                                                     RebuildVvalue, isoValue);
-        cudaDeviceSynchronize();
-
-        cudaFree(ReplaceNodeId);
-        cudaFree(IsRoot);
-
-        int *RebuildVexNums = NULL;
-        nByte = 1ll * sizeof(int) * RebuildEdgeArray_sz;
-        CHECK(cudaMalloc((int **) &RebuildVexNums, nByte));
-        CHECK(cudaMemset(RebuildVexNums, 0, nByte));
-
-        generateSubdivideVexNums<<<grid, block>>>(RebuildEdgeArray, RebuildEdgeArray_sz,
-                                                  NodeArray_sz,
-                                                  RebuildArray, RebuildVvalue,
-                                                  RebuildVexNums);
-        cudaDeviceSynchronize();
+            maintainSubdivideEdgeNodePointer<<<grid, block>>>(RebuildEdgeArray, RebuildEdgeArray_sz,
+                                                              NodeArray_sz,
+                                                              RebuildArray,
+                                                              CenterBuffer,
+                                                              RebuildCenterBuffer);
+            cudaDeviceSynchronize();
 
 
-        int *RebuildVexAddress = NULL;
-        nByte = 1ll * sizeof(int) * RebuildEdgeArray_sz;
-        CHECK(cudaMalloc((int **) &RebuildVexAddress, nByte));
-        CHECK(cudaMemset(RebuildVexAddress, 0, nByte));
+            float *RebuildVvalue = NULL;
+            nByte = 1ll * sizeof(float) * RebuildVertexArray_sz;
+            CHECK(cudaMalloc((float **) &RebuildVvalue, nByte));
+            CHECK(cudaMemset(RebuildVvalue, 0, nByte));
 
-        thrust::device_ptr<int> RebuildVexNums_ptr = thrust::device_pointer_cast<int>(RebuildVexNums);
-        thrust::device_ptr<int> RebuildVexAddress_ptr = thrust::device_pointer_cast<int>(RebuildVexAddress);
+            computeSubdivideVertexImplicitFunctionValue<<<grid, block>>>(RebuildVertexArray, RebuildVertexArray_sz,
+                                                                         RebuildArray, ReplaceNodeId, IsRoot,
+                                                                         NodeArray, NodeArray_sz,
+                                                                         d_x, EncodedNodeIdxInFunction,
+                                                                         baseFunctions_d,
+                                                                         RebuildVvalue, isoValue);
+            cudaDeviceSynchronize();
 
-        thrust::exclusive_scan(RebuildVexNums_ptr, RebuildVexNums_ptr + RebuildEdgeArray_sz, RebuildVexAddress_ptr);
-        cudaDeviceSynchronize();
+            cudaFree(ReplaceNodeId);
+            cudaFree(IsRoot);
 
-        int RebuildLastVexAddr;
-        int RebuildLastVexNums;
-        CHECK(cudaMemcpy(&RebuildLastVexAddr, RebuildVexAddress + RebuildEdgeArray_sz - 1, sizeof(int),
-                         cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(&RebuildLastVexNums, RebuildVexNums + RebuildEdgeArray_sz - 1, sizeof(int),
-                         cudaMemcpyDeviceToHost));
+            int *RebuildVexNums = NULL;
+            nByte = 1ll * sizeof(int) * RebuildEdgeArray_sz;
+            CHECK(cudaMalloc((int **) &RebuildVexNums, nByte));
+            CHECK(cudaMemset(RebuildVexNums, 0, nByte));
 
-        int RebuildAllVexNums = RebuildLastVexAddr + RebuildLastVexNums;
+            generateSubdivideVexNums<<<grid, block>>>(RebuildEdgeArray, RebuildEdgeArray_sz,
+                                                      NodeArray_sz,
+                                                      RebuildArray, RebuildVvalue,
+                                                      RebuildVexNums);
+            cudaDeviceSynchronize();
+
+
+            int *RebuildVexAddress = NULL;
+            nByte = 1ll * sizeof(int) * RebuildEdgeArray_sz;
+            CHECK(cudaMalloc((int **) &RebuildVexAddress, nByte));
+            CHECK(cudaMemset(RebuildVexAddress, 0, nByte));
+
+            thrust::device_ptr<int> RebuildVexNums_ptr = thrust::device_pointer_cast<int>(RebuildVexNums);
+            thrust::device_ptr<int> RebuildVexAddress_ptr = thrust::device_pointer_cast<int>(RebuildVexAddress);
+
+            thrust::exclusive_scan(RebuildVexNums_ptr, RebuildVexNums_ptr + RebuildEdgeArray_sz, RebuildVexAddress_ptr);
+            cudaDeviceSynchronize();
+
+            int RebuildLastVexAddr;
+            int RebuildLastVexNums;
+            CHECK(cudaMemcpy(&RebuildLastVexAddr, RebuildVexAddress + RebuildEdgeArray_sz - 1, sizeof(int),
+                             cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(&RebuildLastVexNums, RebuildVexNums + RebuildEdgeArray_sz - 1, sizeof(int),
+                             cudaMemcpyDeviceToHost));
+
+            int RebuildAllVexNums = RebuildLastVexAddr + RebuildLastVexNums;
 
 //        printf("RebuildAllVexNums:%d\n", RebuildAllVexNums);
 
 
-        int *RebuildTriNums = NULL;
-        nByte = 1ll * sizeof(int) * depthNodeCount[maxDepth_h];
-        CHECK(cudaMalloc((int **) &RebuildTriNums, nByte));
-        CHECK(cudaMemset(RebuildTriNums, 0, nByte));
+            int *RebuildTriNums = NULL;
+            nByte = 1ll * sizeof(int) * depthNodeCount[maxDepth_h];
+            CHECK(cudaMalloc((int **) &RebuildTriNums, nByte));
+            CHECK(cudaMemset(RebuildTriNums, 0, nByte));
 
-        int *RebuildCubeCatagory = NULL;
-        nByte = 1ll * sizeof(int) * depthNodeCount[maxDepth_h];
-        CHECK(cudaMalloc((int **) &RebuildCubeCatagory, nByte));
-        CHECK(cudaMemset(RebuildCubeCatagory, 0, nByte));
+            int *RebuildCubeCatagory = NULL;
+            nByte = 1ll * sizeof(int) * depthNodeCount[maxDepth_h];
+            CHECK(cudaMalloc((int **) &RebuildCubeCatagory, nByte));
+            CHECK(cudaMemset(RebuildCubeCatagory, 0, nByte));
 
-        generateTriNums<<<grid, block>>>(RebuildArray,
-                                         depthNodeAddress[maxDepth_h], rebuildNums,
-                                         RebuildVvalue,
-                                         RebuildTriNums, RebuildCubeCatagory);
-        cudaDeviceSynchronize();
+            generateTriNums<<<grid, block>>>(RebuildArray,
+                                             depthNodeAddress[maxDepth_h], rebuildNums,
+                                             RebuildVvalue,
+                                             RebuildTriNums, RebuildCubeCatagory);
+            cudaDeviceSynchronize();
 
-        int *RebuildTriAddress = NULL;
-        nByte = 1ll * sizeof(int) * depthNodeCount[maxDepth_h];
-        CHECK(cudaMalloc((int **) &RebuildTriAddress, nByte));
-        CHECK(cudaMemset(RebuildTriAddress, 0, nByte));
+            int *RebuildTriAddress = NULL;
+            nByte = 1ll * sizeof(int) * depthNodeCount[maxDepth_h];
+            CHECK(cudaMalloc((int **) &RebuildTriAddress, nByte));
+            CHECK(cudaMemset(RebuildTriAddress, 0, nByte));
 
-        thrust::device_ptr<int> RebuildTriNums_ptr = thrust::device_pointer_cast<int>(RebuildTriNums);
-        thrust::device_ptr<int> RebuildTriAddress_ptr = thrust::device_pointer_cast<int>(RebuildTriAddress);
+            thrust::device_ptr<int> RebuildTriNums_ptr = thrust::device_pointer_cast<int>(RebuildTriNums);
+            thrust::device_ptr<int> RebuildTriAddress_ptr = thrust::device_pointer_cast<int>(RebuildTriAddress);
 
-        thrust::exclusive_scan(RebuildTriNums_ptr, RebuildTriNums_ptr + depthNodeCount[maxDepth_h],
-                               RebuildTriAddress_ptr);
-        cudaDeviceSynchronize();
+            thrust::exclusive_scan(RebuildTriNums_ptr, RebuildTriNums_ptr + depthNodeCount[maxDepth_h],
+                                   RebuildTriAddress_ptr);
+            cudaDeviceSynchronize();
 
-        Point3D<float> *RebuildVertexBuffer = NULL;
-        nByte = 1ll * sizeof(Point3D<float>) * RebuildAllVexNums;
-        CHECK(cudaMallocManaged((Point3D<float> **) &RebuildVertexBuffer, nByte));
+            Point3D<float> *RebuildVertexBuffer = NULL;
+            nByte = 1ll * sizeof(Point3D<float>) * RebuildAllVexNums;
+            CHECK(cudaMallocManaged((Point3D<float> **) &RebuildVertexBuffer, nByte));
 
 
-        EdgeNode *RebuildValidEdgeArray = NULL;
-        nByte = 1ll * sizeof(EdgeNode) * RebuildAllVexNums;
-        CHECK(cudaMalloc((EdgeNode **) &RebuildValidEdgeArray, nByte));
-        thrust::device_ptr<EdgeNode> RebuildValidEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(
-                RebuildValidEdgeArray);
-        RebuildEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(RebuildEdgeArray);
-        thrust::device_ptr<EdgeNode> RebuildValidEdgeArray_end = thrust::copy_if(RebuildEdgeArray_ptr,
-                                                                                 RebuildEdgeArray_ptr +
-                                                                                 RebuildEdgeArray_sz,
-                                                                                 RebuildVexNums_ptr,
-                                                                                 RebuildValidEdgeArray_ptr,
+            EdgeNode *RebuildValidEdgeArray = NULL;
+            nByte = 1ll * sizeof(EdgeNode) * RebuildAllVexNums;
+            CHECK(cudaMalloc((EdgeNode **) &RebuildValidEdgeArray, nByte));
+            thrust::device_ptr<EdgeNode> RebuildValidEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(
+                    RebuildValidEdgeArray);
+            RebuildEdgeArray_ptr = thrust::device_pointer_cast<EdgeNode>(RebuildEdgeArray);
+            thrust::device_ptr<EdgeNode> RebuildValidEdgeArray_end = thrust::copy_if(RebuildEdgeArray_ptr,
+                                                                                     RebuildEdgeArray_ptr +
+                                                                                     RebuildEdgeArray_sz,
+                                                                                     RebuildVexNums_ptr,
+                                                                                     RebuildValidEdgeArray_ptr,
+                                                                                     validVexNums());
+            cudaDeviceSynchronize();
+
+            int *RebuildValidVexAddress = NULL;
+            nByte = 1ll * sizeof(int) * RebuildAllVexNums;
+            CHECK(cudaMalloc((int **) &RebuildValidVexAddress, nByte));
+            thrust::device_ptr<int> RebuildValidVexAddress_ptr = thrust::device_pointer_cast<int>(RebuildValidVexAddress);
+            thrust::device_ptr<int> RebuildValidVexAddress_end = thrust::copy_if(RebuildVexAddress_ptr,
+                                                                                 RebuildVexAddress_ptr +
+                                                                                 RebuildEdgeArray_sz, RebuildVexNums_ptr,
+                                                                                 RebuildValidVexAddress_ptr,
                                                                                  validVexNums());
-        cudaDeviceSynchronize();
+            cudaDeviceSynchronize();
 
-        int *RebuildValidVexAddress = NULL;
-        nByte = 1ll * sizeof(int) * RebuildAllVexNums;
-        CHECK(cudaMalloc((int **) &RebuildValidVexAddress, nByte));
-        thrust::device_ptr<int> RebuildValidVexAddress_ptr = thrust::device_pointer_cast<int>(RebuildValidVexAddress);
-        thrust::device_ptr<int> RebuildValidVexAddress_end = thrust::copy_if(RebuildVexAddress_ptr,
-                                                                             RebuildVexAddress_ptr +
-                                                                             RebuildEdgeArray_sz, RebuildVexNums_ptr,
-                                                                             RebuildValidVexAddress_ptr,
-                                                                             validVexNums());
-        cudaDeviceSynchronize();
+            generateSubdivideIntersectionPoint<<<grid, block>>>(RebuildValidEdgeArray, RebuildAllVexNums,
+                                                                RebuildVertexArray, RebuildArray,
+                                                                NodeArray_sz,
+                                                                RebuildValidVexAddress, RebuildVvalue,
+                                                                RebuildVertexBuffer);
+            cudaDeviceSynchronize();
 
-        generateSubdivideIntersectionPoint<<<grid, block>>>(RebuildValidEdgeArray, RebuildAllVexNums,
-                                                            RebuildVertexArray, RebuildArray,
-                                                            NodeArray_sz,
-                                                            RebuildValidVexAddress, RebuildVvalue,
-                                                            RebuildVertexBuffer);
-        cudaDeviceSynchronize();
-
-        cudaFree(RebuildValidEdgeArray);
-        cudaFree(RebuildValidVexAddress);
-        cudaFree(RebuildVvalue);
+            cudaFree(RebuildValidEdgeArray);
+            cudaFree(RebuildValidVexAddress);
+            cudaFree(RebuildVvalue);
 
 
-        int RebuildLastTriAddr;
-        int RebuildLastTriNums;
+            int RebuildLastTriAddr;
+            int RebuildLastTriNums;
 //        RebuildLastTriAddr = RebuildTriAddress[depthNodeCount[maxDepth_h] - 1];
 //        RebuildLastTriNums = RebuildTriNums[depthNodeCount[maxDepth_h] - 1];
-        CHECK(cudaMemcpy(&RebuildLastTriAddr,RebuildTriAddress+depthNodeCount[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(&RebuildLastTriNums,RebuildTriNums+depthNodeCount[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
-        int RebuildAllTriNums = RebuildLastTriAddr + RebuildLastTriNums;
+            CHECK(cudaMemcpy(&RebuildLastTriAddr,RebuildTriAddress+depthNodeCount[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
+            CHECK(cudaMemcpy(&RebuildLastTriNums,RebuildTriNums+depthNodeCount[maxDepth_h]-1,sizeof(int),cudaMemcpyDeviceToHost));
+            int RebuildAllTriNums = RebuildLastTriAddr + RebuildLastTriNums;
 
 //        printf("RebuildAllTriNums:%d\n", RebuildAllTriNums);
 
-        cudaFree(RebuildVexNums);
+            cudaFree(RebuildVexNums);
 
-        int *RebuildTriangleBuffer = NULL;
-        nByte = 1ll * sizeof(int) * 3 * RebuildAllTriNums;
-        CHECK(cudaMallocManaged((int **) &RebuildTriangleBuffer, nByte));
+            int *RebuildTriangleBuffer = NULL;
+            nByte = 1ll * sizeof(int) * 3 * RebuildAllTriNums;
+            CHECK(cudaMallocManaged((int **) &RebuildTriangleBuffer, nByte));
 
-        generateSubdivideTrianglePos<<<grid, block>>>(RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
-                                                      RebuildTriNums, RebuildCubeCatagory,
-                                                      RebuildVexAddress,
-                                                      RebuildTriAddress, RebuildTriangleBuffer);
-        cudaDeviceSynchronize();
+            generateSubdivideTrianglePos<<<grid, block>>>(RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
+                                                          RebuildTriNums, RebuildCubeCatagory,
+                                                          RebuildVexAddress,
+                                                          RebuildTriAddress, RebuildTriangleBuffer);
+            cudaDeviceSynchronize();
 
-        insertTriangle(RebuildVertexBuffer, RebuildAllVexNums,
-                       RebuildTriangleBuffer, RebuildAllTriNums,
-                       mesh);
+            insertTriangle(RebuildVertexBuffer, RebuildAllVexNums,
+                           RebuildTriangleBuffer, RebuildAllTriNums,
+                           mesh,vertexIdx);
 
-        cudaFree(fixedDepthNums);
-        cudaFree(depthNodeAddress_d);
-        cudaFree(fixedDepthAddress);
-        cudaFree(RebuildArray);
-        cudaFree(RebuildDepthBuffer);
-        cudaFree(RebuildCenterBuffer);
-        cudaFree(RebuildVertexArray);
-        cudaFree(RebuildEdgeArray);
-        cudaFree(RebuildVexAddress);
-        cudaFree(RebuildTriNums);
-        cudaFree(RebuildCubeCatagory);
-        cudaFree(RebuildTriAddress);
-        cudaFree(RebuildVertexBuffer);
-        cudaFree(RebuildTriangleBuffer);
+            markCrossedCoarseLeaf<<<grid, block>>>(RebuildArray, depthNodeAddress[maxDepth_h], rebuildNums,
+                                                   RebuildCubeCatagory,
+                                                   NodeArray, NodeArray_sz);
+            restoreSubdivideNode<<<grid, block>>>(SubdivideNode, finerDepthStart, finerDepthStart + finerSubdivideNum,
+                                                  SubdivideDepthBuffer, NodeArray);
+            cudaDeviceSynchronize();
+
+            cudaFree(fixedDepthNums);
+            cudaFree(depthNodeAddress_d);
+            cudaFree(fixedDepthAddress);
+            cudaFree(RebuildArray);
+            cudaFree(RebuildDepthBuffer);
+            cudaFree(RebuildCenterBuffer);
+            cudaFree(RebuildVertexArray);
+            cudaFree(RebuildEdgeArray);
+            cudaFree(RebuildVexAddress);
+            cudaFree(RebuildTriNums);
+            cudaFree(RebuildCubeCatagory);
+            cudaFree(RebuildTriAddress);
+            cudaFree(RebuildVertexBuffer);
+            cudaFree(RebuildTriangleBuffer);
+        }
+
+        cudaFree(SubdivideDepthBuffer);
+        printf("GPU processing finer subdivide nodes takes %lfs\n",cpuSecond()-mid14);
     }
+    cudaFree(SubdivideNode);
 
     double mid15 = cpuSecond();
-    printf("GPU processing finer subdivide nodes takes %lfs\n",mid15-mid14);
 
     PlyWriteTriangles(outName,&mesh, PLY_ASCII,center,scale,NULL,0);
 
